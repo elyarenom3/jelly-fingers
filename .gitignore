@@ -1,0 +1,26 @@
+# CAD exports (STL comes from jelly_finger.scad via export_stl.py)
+step/
+stl/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Rig-specific calibration and taught arm poses
+jelly_config.json
+
+# Large raw sensor logs
+presses_*.csv
+drift_*.csv
+
+# Outputs the scripts regenerate
+results.csv
+pred_*.csv
+curve*.csv
+sim_*.csv
+*.pt
+*.png

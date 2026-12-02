@@ -1,0 +1,14 @@
+file,quantity,material,size_x_mm,size_y_mm,size_z_mm,volume_cm3_each,what
+carrier.stl,10,PLA or PETG,62.0,34.0,6.0,6.5,"8 fingertips, 1 for the dummy pad, 1 spare"
+plug_25.stl,2,PETG,30.0,15.0,16.5,3.4,"standard plug, 2.5 mm skin"
+plug_20.stl,1,PETG,30.0,15.0,17.0,3.5,"thinner skin, 2.0 mm"
+plug_30.stl,1,PETG,30.0,15.0,16.0,3.2,"thicker skin, 3.0 mm"
+mould.stl,2,PETG,71.0,43.0,11.0,23.0,casting tray
+cradle.stl,1,PLA or PETG,66.0,38.0,6.0,6.1,sits across the load cell
+template.stl,1,PLA or PETG,66.0,38.0,15.5,19.9,stylus guide
+stylus.stl,3,PLA or PETG,14.0,14.0,38.5,2.3,"2 spares, the shaft is thin"
+probe.stl,1,PLA or PETG,12.0,12.0,18.5,0.9,for the arm rig
+saddle.stl,1,PLA or PETG,66.0,34.0,6.2,10.5,fixed jaw of the arm
+anvil_5.stl,1,PLA or PETG,40.0,20.9,30.0,10.3,"moving jaw, 5 mm objects"
+anvil_20.stl,1,PLA or PETG,40.0,27.6,30.0,10.6,"moving jaw, 20 mm objects"
+dummy.stl,1,PLA or PETG,44.0,28.0,6.0,6.1,rigid stand-in for the gel

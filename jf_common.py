@@ -1,0 +1,174 @@
+"""
+jf_common.py  -  shared code for the jelly fingertip: serial readout, features, dataset loading.
+
+pip install pyserial numpy
+
+Quick checks from a terminal:
+  python jf_common.py --port /dev/ttyACM0 --watch      live view of the 8 strongest features
+  python jf_common.py --port /dev/ttyACM0 --phantom    test with the 8-resistor ring instead of gel
+"""
+import argparse
+import csv
+import itertools
+import time
+
+import numpy as np
+
+N_EL = 8
+PAIRS = list(itertools.combinations(range(N_EL), 2))        # 28 drive pairs, same order as the firmware
+QUICK_PAIRS = [(0, 4), (1, 5), (2, 6), (3, 7)]
+ADC_FULL = 2 ** 14 * 2                                       # 14 bit, NAVG = 2 samples summed
+RS = 10e3                                                    # series resistor on each drive pin, ohms
+
+META = ["t", "finger", "stage", "press", "u", "v", "x_mm", "y_mm", "step", "force_n", "temp_c", "rh"]
+N_RAW = len(PAIRS) * N_EL                                    # 224 numbers per full frame
+
+
+class Readout:
+    """Talks to jelly_readout.ino over USB serial."""
+
+    def __init__(self, port, baud=115200, timeout=3.0):
+        import serial
+        self.ser = serial.Serial(port, baud, timeout=timeout)
+        time.sleep(2.0)
+        self.ser.reset_input_buffer()
+
+    def _ask(self, cmd, tag):
+        self.ser.write(cmd)
+        for _ in range(5):
+            parts = self.ser.readline().decode(errors="ignore").strip().split(",")
+            if parts and parts[0] == tag:
+                return parts
+        raise RuntimeError(f"no '{tag}' reply from the Arduino, check the port and the sketch")
+
+    def frame(self, quick=False):
+        """Returns (load cell raw, array of shape (pairs, 8))."""
+        p = self._ask(b"Q" if quick else b"F", "Q" if quick else "F")
+        return int(p[2]), np.array(p[3:], dtype=np.float64).reshape(-1, N_EL)
+
+    def load_raw(self):
+        return int(self._ask(b"L", "L")[2])
+
+    def env(self):
+        p = self._ask(b"E", "E")
+        return float(p[2]), float(p[3])
+
+    def close(self):
+        self.ser.close()
+
+
+def features(raw, pairs=PAIRS):
+    """
+    raw: (..., n_pairs, 8) differential counts from the firmware.
+    Returns (pattern, span).
+      pattern: potential at each of the 6 passive electrodes as a fraction of the drive span.
+               Depends on the SHAPE of the current flow only, so a uniform change in gel
+               conductivity (temperature, humidity) cancels out.
+      span:    fraction of the supply that lands across the gel for each pair.
+               Rises and falls with the overall gel resistance, so it carries the drift.
+    """
+    raw = np.asarray(raw, dtype=np.float64)
+    pat, span = [], []
+    for k, (a, b) in enumerate(pairs):
+        d = raw[..., k, :]
+        s = d[..., a] - d[..., b]
+        s = np.where(np.abs(s) < 1.0, 1.0, s)
+        passive = [i for i in range(N_EL) if i not in (a, b)]
+        pat.append((d[..., passive] - d[..., [b]]) / s[..., None])
+        span.append(s / (2.0 * ADC_FULL))
+    return np.concatenate(pat, axis=-1), np.stack(span, axis=-1)
+
+
+def feature_vector(raw, pairs=PAIRS):
+    pat, span = features(raw, pairs)
+    return np.concatenate([pat, span], axis=-1)              # 168 + 28 = 196 for a full frame
+
+
+class Log:
+    """Appends rows to a CSV: the META columns, then the 224 raw numbers."""
+
+    def __init__(self, path):
+        import os
+        new = not os.path.exists(path)
+        self.f = open(path, "a", newline="")
+        self.w = csv.writer(self.f)
+        if new:
+            self.w.writerow(META + [f"d{i}" for i in range(N_RAW)])
+
+    def row(self, raw, **meta):
+        self.w.writerow([meta.get(k, "") for k in META] + [int(x) for x in np.asarray(raw).ravel()])
+        self.f.flush()
+
+
+def load(paths):
+    """Reads one or more log files. Returns (meta dict of arrays, raw array (n, 28, 8))."""
+    rows = []
+    for path in ([paths] if isinstance(paths, str) else paths):
+        with open(path) as f:
+            r = csv.reader(f)
+            next(r)
+            rows += [row for row in r if len(row) == len(META) + N_RAW]
+    cols = list(zip(*rows))
+    meta = {}
+    for i, k in enumerate(META):
+        if k in ("finger", "stage"):
+            meta[k] = np.array(cols[i])
+        else:
+            meta[k] = np.array([float(x) if x not in ("", "nan") else np.nan for x in cols[i]])
+    raw = np.array([r[len(META):] for r in rows], dtype=np.float64).reshape(-1, len(PAIRS), N_EL)
+    return meta, raw
+
+
+def make_xy(meta, raw):
+    """
+    Model input and target for every pressed frame.
+      X: feature vector of the pressed frame MINUS the unloaded frame taken just before that press
+      Y: x_mm, y_mm, force_n
+      g: press id (keep all frames of one press on the same side of a train/test split)
+    """
+    f = feature_vector(raw)
+    key = np.array([f"{a}|{b}|{int(c)}" for a, b, c in zip(meta["finger"], meta["stage"], meta["press"])])
+    X, Y, g = [], [], []
+    for k in np.unique(key):
+        idx = np.where(key == k)[0]
+        base = idx[meta["step"][idx] == 0]
+        hit = idx[meta["step"][idx] > 0]
+        if len(base) == 0 or len(hit) == 0:
+            continue
+        f0 = f[base].mean(axis=0)
+        X.append(f[hit] - f0)
+        Y.append(np.stack([meta["x_mm"][hit], meta["y_mm"][hit], meta["force_n"][hit]], axis=1))
+        g += [k] * len(hit)
+    return np.concatenate(X), np.concatenate(Y), np.array(g)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", required=True)
+    ap.add_argument("--watch", action="store_true")
+    ap.add_argument("--phantom", action="store_true")
+    a = ap.parse_args()
+    dev = Readout(a.port)
+    if a.phantom:
+        # ring of 8 equal resistors between neighbouring electrodes, drive pair (0,4)
+        _, raw = dev.frame()
+        pat, span = features(raw)
+        k = PAIRS.index((0, 4))
+        got = pat[k * 6:(k + 1) * 6]
+        want = np.array([0.75, 0.50, 0.25, 0.25, 0.50, 0.75])
+        print("pair (0,4) pattern:", np.round(got, 3), " expected:", want)
+        print("PASS" if np.allclose(got, want, atol=0.03) else "FAIL: check wiring and resistor values")
+    if a.watch:
+        _, raw0 = dev.frame()
+        f0 = feature_vector(raw0)
+        _, span = features(raw0)
+        r = span / (1 - span) * 2 * RS / 1e3
+        print(f"share of the supply across the gel: {span.min():.2f} to {span.max():.2f} (aim for 0.2 to 0.8)")
+        print(f"electrode-pair resistance: {r.min():.0f} to {r.max():.0f} kOhm")
+        print("unloaded frame stored. Press the pad. Ctrl+C to stop.")
+        while True:
+            hx, raw = dev.frame()
+            d = feature_vector(raw) - f0
+            top = np.argsort(-np.abs(d))[:8]
+            print(f"load {hx:>9d} | change x1000: " + " ".join(f"{1000 * d[i]:+6.1f}" for i in top)
+                  + f" | norm {1000 * np.linalg.norm(d):6.1f}")
