@@ -18,7 +18,7 @@ N_EL = 8
 PAIRS = list(itertools.combinations(range(N_EL), 2))        # 28 drive pairs, same order as the firmware
 QUICK_PAIRS = [(0, 4), (1, 5), (2, 6), (3, 7)]
 ADC_FULL = 2 ** 14 * 2                                       # 14 bit, NAVG = 2 samples summed
-RS = 100e3                                                   # series resistor on each drive pin, ohms
+RS = 10e3                                                    # series resistor on each drive pin, ohms
 
 META = ["t", "finger", "stage", "press", "u", "v", "x_mm", "y_mm", "step", "force_n", "temp_c", "rh"]
 N_RAW = len(PAIRS) * N_EL                                    # 224 numbers per full frame

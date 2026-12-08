@@ -6,7 +6,7 @@
 //   Also reads the HX711 load cell amplifier, and a BME280 when I enable it.
 //
 // Wiring
-//   Electrode E0..E7  ->  A0..A7 directly  AND  through a 100 k resistor each to D2..D9
+//   Electrode E0..E7  ->  A0..A7 directly  AND  through a 10 k resistor each to D2..D9
 //   HX711 DT -> D10,  HX711 SCK -> D11,  HX711 VCC -> 5V,  GND -> GND
 //   BME280 (optional) on the Qwiic socket
 //
