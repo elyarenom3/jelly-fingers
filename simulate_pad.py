@@ -29,7 +29,7 @@ BOLT_X, BOLT_Y = 18.0, 10.5        # bolt ring half spacing
 T_RIM, T_MEM = 4.5, 2.5            # gel thickness on the rim / on the membrane
 CELL = 0.5                         # grid size
 RHO = 50.0                         # gel resistivity in ohm metres. My guess until I measure it with jf_common.py --watch
-RS = 10e3                          # series resistor on each drive pin
+RS = 100e3                         # series resistor on each drive pin
 VCC, ADC_BITS, NAVG = 5.0, 14, 2
 GAUGE = 1.5                        # resistance change per unit stretch (Hardman et al. 2022)
 
