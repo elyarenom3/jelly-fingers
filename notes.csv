@@ -19,3 +19,7 @@ date,finger,text
 2026-12-08 14:59:01,ALL,"READY judged from the daily weights in notes: F01-F05 and F08 on day 5 (7 Dec), F06 and F07 on day 6 (8 Dec). Day 0 = 2 Dec. Total gel lost 22-38%, above the ~20% in the paper."
 2026-12-08 17:31:54,ALL,"F7: F06 on 10k gave share 0.87-0.93, pair resistance 131-279 kOhm. Swapped all 8 drive resistors to 100k, RS = 100000 in jf_common.py."
 2026-12-08 17:48:55,ALL,"simulate_pad.py: RHO 50 -> 650 and RS 10k -> 100k, fitted to F06 day 6 (131-279 kOhm measured)"
+2026-12-08 19:21:03,ALL,"Correction: the 131-279 kOhm reading on F06 was caused by loose leads. With leads refixed, F06 measures 7-22 kOhm. Back to 10k drive resistors, RS = 10000, simulator RHO = 50."
+2026-12-08 21:54:36,ALL,"scale: 76.68 g mass, 112030 counts per newton"
+2026-12-08 22:01:50,ALL,"arm on port /dev/cu.usbserial-210, supply 11.6 V"
+2026-12-09 16:40:42,ALL,"taught on the dummy: E0-E2 0.155 rad, E0-E6 0.009 rad, lift 0.172 rad"
