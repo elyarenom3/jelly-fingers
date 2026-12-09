@@ -23,3 +23,4 @@ date,finger,text
 2026-12-08 21:54:36,ALL,"scale: 76.68 g mass, 112030 counts per newton"
 2026-12-08 22:01:50,ALL,"arm on port /dev/cu.usbserial-210, supply 11.6 V"
 2026-12-09 16:40:42,ALL,"taught on the dummy: E0-E2 0.155 rad, E0-E6 0.009 rad, lift 0.172 rad"
+2026-12-09 17:39:42,ALL,"press: first move swung up from below and knocked the block setup. One goto runs every servo at the same speed, so wrist and roll finished last at rig height. Now approach() glides in 40 small coordinated steps to a hover above the E0 lift pose, then 15 steps down along the lift. Hover is 1.7 lift heights (about 14 mm) above the lift pose instead of 5, capped by the wrist limit with today's teach."

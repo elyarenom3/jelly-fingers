@@ -46,6 +46,8 @@ CFG = "jelly_config.json"
 WIN_L, WIN_W = 28.0, 14.0        # membrane window in mm, same as jelly_finger.scad
 G = 9.80665
 G_OPEN = 1.60                    # gripper angle used while pressing: about 90 degrees open
+HOVER = 5                        # how far above the lift pose the first move of a press run arrives, in lift heights
+                                 # (5 x 8 mm, about 4 cm); approach() uses less if a joint would pass its limit
 GRID = [(i, j) for j in range(3) for i in range(4)]          # the 12 press points of the template
 
 
@@ -432,6 +434,42 @@ def touch_pose(c, u, v):
     return (1 - u) * (1 - v) * t[0] + u * (1 - v) * t[1] + (1 - u) * v * t[2] + u * v * t[3]
 
 
+def glide(arm, q, seconds=3.0, steps=30):
+    """
+    Moves to q in small steps along a straight line in joint space, so every joint arrives together.
+    One big move command runs every servo at the same speed, so the joints with small changes finish
+    early, and the last ones to finish swing the gripper in from below.
+    """
+    q = np.clip(np.asarray(q, dtype=float), arm.LO, arm.HI)
+    q0 = arm.read()
+    dt = seconds / steps
+    spd = np.abs(q - q0).max() / steps / arm.COUNT / dt * 1.3          # counts per second for the busiest joint
+    for k in range(1, steps + 1):
+        arm.send(q0 + (q - q0) * k / steps, spd=int(np.clip(spd, 40, 1500)), acc=30)
+        time.sleep(dt)
+    arm.goto(q, seconds=0.5)                                               # settle and correct, as before
+
+
+def approach(arm, c, lift):
+    """
+    From wherever the arm is: up and over to a hover pose above the lift pose over E0, then down onto it.
+    The hover pose carries on along the taught lift for HOVER more lift heights, or fewer if that would push
+    a joint past its limit. glide would clip that joint and the last move down would no longer follow the lift.
+    """
+    over = touch_pose(c, 0, 0) + lift
+    k, limited = float(HOVER), None
+    for j in np.flatnonzero(np.abs(lift) > 1e-4):
+        edge = arm.HI[j] - 0.03 if lift[j] > 0 else arm.LO[j] + 0.03       # stop 0.03 rad short of the limit
+        kj = (edge - over[j]) / lift[j]
+        if kj < k:
+            k, limited = max(kj, 0.0), arm.KEYS[j]
+    if limited:
+        print(f"approach: hovering {k:.1f} lift heights above the lift pose instead of {HOVER}, "
+              f"the {limited} joint is near its limit")
+    glide(arm, over + k * lift, seconds=4.0, steps=40)
+    glide(arm, over, seconds=1.5, steps=15)
+
+
 def cmd_press(a):
     arm, dev, c = Arm(a.arm, skip=a.dev), Readout(a.dev), cfg_load()
     need(c, "hx_per_n", "run 'python collect.py scale' first")
@@ -439,7 +477,7 @@ def cmd_press(a):
     lift = np.array(c["lift"])
     log = Log(a.out or f"presses_{a.finger}.csv")
     rng = np.random.default_rng()
-    arm.goto(touch_pose(c, 0, 0) + lift, seconds=3.0)          # slow first move from wherever the arm is
+    approach(arm, c, lift)                                     # up and over the rig, then down along the lift
     for p in list(range(32, a.pgain, 16)) + ([a.pgain] if a.pgain > 16 else []):
         arm.gain(p)                                            # raise the gain in stages, a jump can trip the current limit
         time.sleep(0.3)
