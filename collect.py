@@ -17,6 +17,7 @@ Before the arm arrives (cartridge in the cradle on the load cell, stylus through
 With the arm (cartridge on the fixed jaw, probe standing in the cradle):
   python collect.py arm   --arm auto                        find the arm and print its joint angles
   python collect.py teach --arm auto                        store 5 poses by moving the limp arm by hand
+  python collect.py teach --arm auto --lift-only            keep the four corners, teach only the lifted pose again
   python collect.py check --arm auto --dev PORT             rehearse the press motion point by point, get told what to change
   python collect.py press --arm auto --dev PORT --finger F01 --stage fresh --n 600 [--clear 12 --up 1]
   python collect.py grasp --arm auto --dev PORT --empty     store the angle where the anvil meets the bare pad
@@ -52,6 +53,7 @@ CLEAR_MM = 12.0                  # press: the pad waits this far above the probe
 UP_MM = 1.0                      # press: each press starts this far above the taught touch, unless --up says otherwise
 HOVER_MM = 40.0                  # the first move of a run arrives this far above the waiting pose, if the joints allow it
 F_TOUCH = 0.02                   # newtons: anything above this counts as contact
+TILT_DEG = 3.0                   # a lifted pose that turns the wrist or roll by more than this is a tilt, not a lift
 MARGIN = 0.03                    # radians kept between a planned pose and a joint limit
 GRID = [(i, j) for j in range(3) for i in range(4)]          # the 12 press points of the template
 
@@ -403,28 +405,53 @@ def cmd_arm(a):
     arm.close()
 
 
+LIFTED = ("LIFTED: straight up from the E0 corner, skin about 8 mm (a pencil) clear of the probe. Lift by the forearm, "
+          "not by turning the gripper, so the pad stays level and the wrist does not turn")
+
+
+def lift_tilt(lift):
+    """How far a lift turns the wrist or the roll, in degrees, and which of the two. A straight lift turns neither."""
+    j = 3 if abs(lift[3]) >= abs(lift[4]) else 4
+    return abs(float(np.degrees(lift[j]))), ("wrist", "roll")[j - 3]
+
+
 def cmd_teach(a):
     arm, c = Arm(a.arm), cfg_load()
     names = ["corner nearest E0 (u=0 v=0), probe just touching the skin",
              "corner nearest E2 (u=1 v=0), just touching",
              "corner nearest E6 (u=0 v=1), just touching",
-             "corner nearest E4 (u=1 v=1), just touching",
-             "LIFTED: back over the E0 corner, skin about 8 mm clear of the probe"]
+             "corner nearest E4 (u=1 v=1), just touching"]
+    if a.lift_only:
+        need(c, "touch", "run teach without --lift-only first")
+        poses, names = [np.array(t) for t in c["touch"]], []
+    else:
+        poses = []
     print("The arm may drive itself to its start pose before the motors let go. Keep hands and the rig clear,")
     print("then catch the forearm as soon as it stops.")
     input("Press Enter to switch the motors off.")
     arm.limp()
-    poses = []
     for nm in names:
         input(f"Move the arm by hand to: {nm}. Hold it still and press Enter.")
         poses.append(np.mean([arm.read() for _ in range(3)], axis=0))
+    while True:
+        input(f"Move the arm by hand to: {LIFTED}. Hold it still and press Enter.")
+        lifted = np.mean([arm.read() for _ in range(3)], axis=0)
+        lift = lifted - poses[0]
+        print("lift per joint, degrees: " + "  ".join(f"{k} {np.degrees(x):+.1f}" for k, x in zip(arm.keys[:5], lift[:5])))
+        tilt, joint = lift_tilt(lift)
+        if tilt <= TILT_DEG:
+            break
+        print(f"That turns the {joint} by {tilt:.0f} degrees: it is a tilt, not a lift. Every move up along it would tilt "
+              f"the pad and swing it sideways, and 'up' at the start of a press would not be up.")
+        if not ask("Try the lifted pose again?"):
+            break
     input("Keep holding the arm in the lifted pose. Press Enter and the motors lock again.")
     arm.stiff()
-    p = np.array(poses)
+    p = np.array(poses + [lifted])
     p[:, 5] = G_OPEN                                           # the gripper stays wide open in every press pose
     c["touch"], c["lift"], c["keys"] = p[:4].tolist(), (p[4] - p[0]).tolist(), arm.keys
     cfg_save(c)
-    print("saved 5 poses to", CFG)
+    print(("saved the lifted pose to " if a.lift_only else "saved 5 poses to ") + CFG)
     along = np.abs(p[1] - p[0])[:5].max()
     across = np.abs(p[2] - p[0])[:5].max()
     up = np.abs(p[4] - p[0])[:5].max()
@@ -623,8 +650,9 @@ def geometry(c, arm, step_frac, clear):
     per_count = L / counts[j] if counts[j] > 0 else np.inf      # mm along the lift per count of the busiest joint
     corners = np.array(c["touch"])
     wait0 = touch_pose(c, 0, 0) + mm(c, clear)
+    tilt, joint = lift_tilt(lift)
     return dict(lift_mm=L, busiest=arm.KEYS[j], per_count=per_count, step_mm=step_frac * L, tol_mm=2.5 * per_count,
-                wrist_share=(abs(lift[3]) + abs(lift[4])) / max(np.abs(lift[:5]).sum(), 1e-9),
+                tilt_deg=tilt, tilt_joint=joint,
                 max_clear=min(room_mm(arm, t, c) for t in corners), hover=min(HOVER_MM, room_mm(arm, wait0, c)))
 
 
@@ -643,6 +671,11 @@ def advise(g, clear, up, a, pts, answers):
     def names(sel):
         return ", ".join(p["name"] for p in pts if sel(p))
 
+    if g["tilt_deg"] > TILT_DEG:
+        out.append(f"Pose 5 turns the {g['tilt_joint']} by {g['tilt_deg']:.0f} degrees: that is a tilt, not a lift. Every "
+                   f"move up along it tilts the pad and swings it sideways, and 'up' at the start of a press is not up. "
+                   f"Re-teach pose 5 with 'python collect.py teach --lift-only', lifting by the forearm with the pad level, "
+                   f"then run check again.")
     w = [p["f_wait"] for p in pts]
     steady = (len(pts) > 1 and np.median(w) > F_TOUCH and max(w) - min(w) < 2 * F_TOUCH
               and all(p["f_start"] < F_TOUCH for p in pts))
@@ -697,8 +730,8 @@ def advise(g, clear, up, a, pts, answers):
     if any(p["dragged"] for p in pts) or answers.get("level") is False:
         how = (f"dragged on the way up over {names(lambda p: p['dragged'])}" if any(p["dragged"] for p in pts)
                else "tilts as it rises")
-        out.append(f"The pad {how}: the taught lift is not straight up. Re-teach pose 5 by lifting from the shoulder and "
-                   f"elbow with the pad level; the wrist and roll joints carry {g['wrist_share']:.0%} of the lift now.")
+        out.append(f"The pad {how}: the taught lift is not straight up. Re-teach pose 5 with 'python collect.py teach "
+                   f"--lift-only', lifting by the forearm with the pad level.")
     if answers.get("approach_ok") is False:
         out.append(f"The first move still came in low. It hovered {g['hover']:.0f} mm above the waiting pose"
                    + (", less than HOVER_MM because a joint is near its limit. Re-teach pose 5 with more shoulder and "
@@ -953,6 +986,7 @@ def parser():
         p.add_argument("--up", type=float, help=f"press, check: how far above the taught touch each press starts, mm "
                                                 f"(default {UP_MM:g}, or what check --save stored)")
         p.add_argument("--auto", action="store_true", help="check: ask nothing, use the load cell only")
+        p.add_argument("--lift-only", action="store_true", help="teach: keep the four corners, teach only the lifted pose again")
         p.add_argument("--save", action="store_true",
                        help="check: store --clear, --up and the measured lift height in jelly_config.json as the defaults")
     return ap

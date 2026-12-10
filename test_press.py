@@ -33,7 +33,7 @@ def synthetic_config():
     t0 = np.array([-0.9, 0.55, 2.4, -1.3, 1.7, 1.6])
     du = np.array([0.0, 0.08, -0.15, 0.0, 0.0, 0.0])          # E0 corner to E2 corner
     dv = np.array([0.0, 0.01, 0.0, -0.005, 0.0, 0.0])         # E0 corner to E6 corner
-    lift = np.array([0.0, -0.06, 0.03, -0.02, 0.1, 0.0])      # pose 5 minus pose 1, about 8 mm up
+    lift = np.array([0.0, -0.1, 0.05, -0.02, 0.01, 0.0])      # pose 5 minus pose 1, about 8 mm up, from the shoulder
     return dict(hx_zero=0.0, hx_per_n=100000.0, keys=list(collect.Arm.KEYS), lift=lift.tolist(),
                 touch=[t0.tolist(), (t0 + du).tolist(), (t0 + dv).tolist(), (t0 + du + dv).tolist()])
 
@@ -56,10 +56,16 @@ class FakeArm:
     def __init__(self, start=HOME):
         self.q = np.array(start, dtype=float)
         self.moves = []                                        # (kind, pose, speed for a send or seconds for a goto)
-        self.gains, self.closed, self.port = [], False, "fake"
+        self.gains, self.closed, self.port, self.keys = [], False, "fake", list(self.KEYS)
 
     def read(self):
         return self.q.copy()
+
+    def limp(self):
+        self.moves.append(("limp", self.q.copy(), 0))
+
+    def stiff(self):
+        self.moves.append(("stiff", self.q.copy(), 0))
 
     def send(self, q, spd=0, acc=10):
         self.q = np.clip(np.asarray(q, dtype=float), self.LO, self.HI)
@@ -175,7 +181,7 @@ class Geometry(unittest.TestCase):
 
     def test_room_stops_short_of_the_nearest_limit(self):
         q = np.array(self.c["touch"][0])
-        q[4] = 3.0                                             # roll 0.11 rad from its limit, with 0.03 kept back, 0.1 rad per 8 mm
+        q[1] = -1.43                                           # shoulder 0.14 rad from its limit, 0.03 kept back, 0.1 rad per 8 mm
         self.assertAlmostEqual(collect.room_mm(self.arm, q, self.c), 8.8)
 
     def test_press_heights_defaults_and_refusals(self):
@@ -191,7 +197,9 @@ class Geometry(unittest.TestCase):
 
     def test_geometry_reports_resolution_and_room(self):
         g = collect.geometry(self.c, self.arm, 0.03, 12.0)
-        self.assertEqual(g["busiest"], "roll")
+        self.assertEqual(g["busiest"], "shoulder")
+        self.assertEqual(g["tilt_joint"], "wrist")
+        self.assertLess(g["tilt_deg"], collect.TILT_DEG)
         self.assertAlmostEqual(g["per_count"], 8.0 * collect.Arm.COUNT / 0.1)
         self.assertAlmostEqual(g["step_mm"], 0.24)
         self.assertEqual(g["hover"], collect.HOVER_MM)
@@ -232,13 +240,13 @@ class Motion(unittest.TestCase):
 
     def test_approach_hover_is_capped_by_a_joint_limit(self):
         for t in self.c["touch"]:
-            t[4] = 3.0                                         # roll close to its limit
+            t[1] = -1.45                                       # shoulder close to its limit
         wait = collect.touch_pose(self.c, 0, 0) + collect.mm(self.c, 4.0)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             collect.approach(self.arm, self.c, wait)
         self.assertLess(max(where(self.c, q)[2] for kind, q, _ in self.arm.moves), 4.0 + collect.HOVER_MM)
-        self.assertLessEqual(max(q[4] for _, q, _ in self.arm.moves), collect.Arm.HI[4] - collect.MARGIN + 1e-9)
+        self.assertGreaterEqual(min(q[1] for _, q, _ in self.arm.moves), collect.Arm.LO[1] + collect.MARGIN - 1e-9)
         self.assertIn("near its limit", out.getvalue())
         np.testing.assert_allclose(self.arm.q, wait)
 
@@ -433,9 +441,17 @@ class Check(unittest.TestCase):
         c = synthetic_config()
         c["lift"] = (0.4 * np.array(c["lift"])).tolist()      # busiest joint 0.04 rad: one count is 0.31 mm, a step 0.24
         out = Bench(c=c).run(*CHECK, "--auto", "--clear", "12", "--up", "1")
-        self.assertIn("less than one encoder count of the roll joint", out)
+        self.assertIn("less than one encoder count of the shoulder joint", out)
         self.assertIn("--step 0.04 makes every step one count", out)
         self.assertIn("--step 0.04", out.splitlines()[-1])
+
+    def test_a_tilted_lift_is_named_as_the_cause(self):
+        c = synthetic_config()
+        c["lift"] = [-0.0015, 0.0153, 0.0951, -0.1897, -0.0015, 0.0]     # my third teach: the wrist turned 11 degrees
+        out = Bench(c=c).run(*CHECK, "--auto", "--clear", "8", "--up", "1")
+        self.assertIn("1. Pose 5 turns the wrist by 11 degrees: that is a tilt, not a lift", out)
+        self.assertIn("teach --lift-only", out)
+        self.assertIn("Next: python collect.py check", out)
 
     def test_grid_rehearses_the_twelve_template_points(self):
         out = Bench().run(*CHECK, "--auto", "--grid")
@@ -450,6 +466,53 @@ class Check(unittest.TestCase):
             self.skipTest("jelly_config.json has no taught poses yet")
         out = Bench(c=c).run(*CHECK, "--auto")
         self.assertTrue("Next:" in out or "Ready:" in out, out)
+
+
+class Teach(unittest.TestCase):
+    def test_stores_the_corners_and_a_straight_lift(self):
+        c = synthetic_config()
+        corners = [np.array(t) for t in c["touch"]]
+        lifted = corners[0] + np.array(c["lift"])
+        b = Bench(c=dict(hx_zero=0.0, hx_per_n=100000.0))     # nothing taught yet
+
+        def answer(prompt):                                    # I move the arm to each pose as it asks
+            for key, q in (("nearest E0", corners[0]), ("nearest E2", corners[1]), ("nearest E6", corners[2]),
+                           ("nearest E4", corners[3]), ("LIFTED", lifted)):
+                if key in prompt:
+                    b.arm.q = q.copy()
+                    b.arm.q[5] = 2.0                           # the gripper reads whatever it was holding
+            return ""
+
+        b.answer = answer
+        out = b.run("teach", "--arm", "fake")
+        self.assertEqual([m[0] for m in b.arm.moves], ["limp", "stiff"])
+        np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in corners])   # hand set to G_OPEN
+        np.testing.assert_allclose(b.saved["lift"], c["lift"])
+        self.assertNotIn("tilt", out)
+        self.assertIn("saved 5 poses", out)
+
+    def test_lift_only_rejects_a_tilt_and_keeps_the_corners(self):
+        c = synthetic_config()
+        e0 = np.array(c["touch"][0])
+        tries = iter([e0 + np.array([0, 0.015, 0.095, -0.19, 0, 0]),      # the gripper pivoted about the wrist
+                      e0 + np.array(c["lift"])])                          # then lifted properly
+        b = Bench(c=c)
+        asked = []
+
+        def answer(prompt):
+            asked.append(prompt)
+            if "LIFTED" in prompt:
+                b.arm.q = next(tries).copy()
+            return "y" if "again" in prompt else ""
+
+        b.answer = answer
+        out = b.run("teach", "--arm", "fake", "--lift-only")
+        self.assertIn("turns the wrist by 11 degrees: it is a tilt, not a lift", out)
+        self.assertEqual(sum("LIFTED" in p for p in asked), 2)
+        self.assertEqual(sum("nearest E" in p for p in asked), 0)
+        self.assertEqual(b.saved["touch"], c["touch"])
+        np.testing.assert_allclose(b.saved["lift"], c["lift"])
+        self.assertIn("saved the lifted pose", out)
 
 
 if __name__ == "__main__":
