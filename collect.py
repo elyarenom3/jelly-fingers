@@ -631,10 +631,11 @@ def geometry(c, arm, step_frac, clear):
 def advise(g, clear, up, a, pts, answers):
     """
     Turns what check measured and what I answered into the changes to make, and the settings to try next.
-    Each point in pts has: name, f_wait, f_start, k_first (first step with contact: 0 at the start, None if none),
-    forces (one per step), why, clear_at_wait, cradle (None, or "across", "down" or "press" for when the pad or
-    carrier touched the cradle), dragged. answers may hold approach_ok, level, gap_mm.
-    Returns (lines, new) where new holds clear, up, step and maybe lift_mm.
+    Each point in pts has: name, f_wait (newtons at the waiting pose, against the zero taken before the approach),
+    f_start (newtons more at the start of the press than at the waiting pose), k_first (first step with contact:
+    0 at the start, None if none), forces (one per step, against the waiting pose), why, clear_at_wait, cradle
+    (None, or "across", "down" or "press" for when the pad or carrier touched the cradle), dragged.
+    answers may hold approach_ok, level, gap_mm. Returns (lines, new) where new holds clear, up, step and maybe lift_mm.
     """
     out, info, new = [], [], dict(clear=clear, up=up, step=a.step)
     s = g["step_mm"]
@@ -642,7 +643,15 @@ def advise(g, clear, up, a, pts, answers):
     def names(sel):
         return ", ".join(p["name"] for p in pts if sel(p))
 
-    low = names(lambda p: p["f_wait"] > F_TOUCH or not p["clear_at_wait"] or p["cradle"] == "across")
+    w = [p["f_wait"] for p in pts]
+    steady = (len(pts) > 1 and np.median(w) > F_TOUCH and max(w) - min(w) < 2 * F_TOUCH
+              and all(p["f_start"] < F_TOUCH for p in pts))
+    if steady:
+        out.append(f"The load cell reads {np.median(w):.2f} N at every waiting pose, the same everywhere, and nothing more "
+                   f"on the way down to the start. That looks like an offset rather than the pad touching: the arm or a "
+                   f"cable moved the cradle or its leads after the zero was taken. Check by eye that the pad is in the air "
+                   f"at the waiting pose; if it is, keep the cables clear of the cradle and run check again.")
+    low = names(lambda p: (p["f_wait"] > F_TOUCH and not steady) or not p["clear_at_wait"] or p["cradle"] == "across")
     if low:
         want = min(clear + 4.0, g["max_clear"])
         new["clear"] = round(want, 1)
@@ -741,8 +750,8 @@ def cmd_check(a):
     print(f"load cell noise {1000 * noise:.1f} mN, contact threshold {1000 * F_TOUCH:.0f} mN"
           + (" (noisy: contact readings near the threshold may be wrong)" if 3 * noise > F_TOUCH else ""))
 
-    def force(n=3):
-        return float(np.mean([dev.load_raw() for _ in range(n)]) - zero) / c["hx_per_n"]
+    def force(zero_at, n=3):
+        return float(np.mean([dev.load_raw() for _ in range(n)]) - zero_at) / c["hx_per_n"]
 
     points = [(f"({i},{j})", *grid_uv(i, j)) for i, j in GRID] if a.grid else POINTS
     answers, pts = {}, []
@@ -756,15 +765,16 @@ def cmd_check(a):
             wait, start = t + mm(c, clear), t + mm(c, up)
             glide(arm, wait, seconds=0.8, steps=8)
             time.sleep(0.3)
-            p = dict(name=name, f_wait=force(), clear_at_wait=True, cradle=None, dragged=False)
+            p = dict(name=name, f_wait=force(zero), clear_at_wait=True, cradle=None, dragged=False)
+            zero_here = zero + p["f_wait"] * c["hx_per_n"]      # like press, which zeros again at every waiting pose
             if not a.auto:
                 p["clear_at_wait"] = ask(f"{name}: is the pad clear of the cradle and the probe here?")
                 if n == 0:
                     answers["gap_mm"] = ask_mm(f"{name}: gap between the pad and the probe tip, in mm")
             glide(arm, start, seconds=0.3 + 0.03 * (clear - up), steps=8, settle=False)
             time.sleep(0.3)
-            p["f_start"] = force()
-            p["forces"], p["why"] = step_down(arm, dev, c, a, start, zero)
+            p["f_start"] = force(zero_here)
+            p["forces"], p["why"] = step_down(arm, dev, c, a, start, zero_here)
             k = [i + 1 for i, f in enumerate(p["forces"]) if f > F_TOUCH]
             p["k_first"] = 0 if p["f_start"] > F_TOUCH else (k[0] if k else None)
             if not a.auto:
@@ -777,12 +787,12 @@ def cmd_check(a):
                     answers["level"] = ask(f"{name}: did the pad stay level on the way up?")
             where = ("at the start" if p["k_first"] == 0 else
                      f"step {p['k_first']} ({p['k_first'] * g['step_mm']:.1f} mm down)" if p["k_first"] else "none")
-            print(f"{name}: wait {p['f_wait']:.2f} N, start {p['f_start']:.2f} N, first contact {where}, stopped after "
-                  f"{len(p['forces'])} steps at {max(p['forces'], default=0.0):.2f} N ({p['why']})")
+            print(f"{name}: {p['f_wait']:.2f} N at the waiting pose, {p['f_start']:+.2f} N more at the start, first contact "
+                  f"{where}, stopped after {len(p['forces'])} steps at {max(p['forces'], default=0.0):.2f} N ({p['why']})")
             pts.append(p)
     finally:
         park(arm, c, clear)
-    drift = force(5)
+    drift = force(zero, 5)
     arm.close()
     if abs(drift) > F_TOUCH:
         print(f"the load cell zero moved by {1000 * drift:.0f} mN during the check, so readings near the threshold are uncertain")
@@ -790,8 +800,8 @@ def cmd_check(a):
     print("\nWhat to change:")
     for i, line in enumerate(lines, 1):
         print(f" {i}. {line}")
-    contact = " ".join(f"{p['name']} " + ("start" if p["k_first"] == 0 else f"s{p['k_first']}" if p["k_first"] else "none")
-                       for p in pts)
+    contact = " ".join(f"{p['name']} w{p['f_wait']:.2f} s{p['f_start']:+.2f} "
+                       + ("start" if p["k_first"] == 0 else f"s{p['k_first']}" if p["k_first"] else "none") for p in pts)
     flags = [f"cradle touched {p['name']} {p['cradle']}" for p in pts if p["cradle"]]
     flags += [f"drag {names}" for names in [", ".join(p["name"] for p in pts if p["dragged"])] if names]
     add_row("notes.csv", ["date", "finger", "text"],

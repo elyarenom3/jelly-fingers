@@ -85,14 +85,15 @@ class FakeRig:
     stiffness newtons for every mm the pad goes below it: a rigid dummy is about 10 N/mm, a gel more like 0.5.
     """
 
-    def __init__(self, arm, c, surface=lambda u, v: 0.0, stiffness=10.0, interrupt_at=None):
+    def __init__(self, arm, c, surface=lambda u, v: 0.0, stiffness=10.0, interrupt_at=None, offset=0.0):
         self.arm, self.c, self.surface, self.k = arm, c, surface, stiffness
+        self.offset = offset                                   # newtons the cell reads whenever the arm is over the rig
         self.interrupt_at, self.frames, self.trace = interrupt_at, 0, []       # trace: (u, v, h, force) per reading
 
     def force(self):
         (u, v, h), res = where(self.c, self.arm.q, residual=True)
         over = res < 1e-4 and -0.5 <= u <= 1.5 and -0.5 <= v <= 1.5          # the pad is over the rig at all
-        f = self.k * max(0.0, self.surface(u, v) - h) if over else 0.0
+        f = self.k * max(0.0, self.surface(u, v) - h) + self.offset if over else 0.0
         self.trace.append((u, v, h, f))
         return f
 
@@ -120,10 +121,11 @@ class FakeLog:
 class Bench:
     """One stand-in arm and rig, and a way to run a collect command against them."""
 
-    def __init__(self, c=None, surface=lambda u, v: 0.0, stiffness=10.0, answers=None, start=HOME, interrupt_at=None):
+    def __init__(self, c=None, surface=lambda u, v: 0.0, stiffness=10.0, answers=None, start=HOME, interrupt_at=None,
+                 offset=0.0):
         self.c = c or synthetic_config()
         self.arm = FakeArm(start)
-        self.rig = FakeRig(self.arm, self.c, surface, stiffness, interrupt_at)
+        self.rig = FakeRig(self.arm, self.c, surface, stiffness, interrupt_at, offset)
         self.answers, self.asked, self.log, self.saved, self.notes, self.out = answers or {}, [], None, None, [], ""
 
     def answer(self, prompt):
@@ -322,8 +324,18 @@ class Check(unittest.TestCase):
         self.assertIn("rigid surface", out)
         self.assertIn("Ready: python collect.py press", out)
         self.assertEqual(len(b.notes), 1)
-        self.assertTrue(b.notes[0][2].startswith("check: clear 12 up 1 step 0.24 mm, first contact E0 s5 E2 s5"))
+        self.assertTrue(b.notes[0][2].startswith("check: clear 12 up 1 step 0.24 mm, first contact "
+                                                 "E0 w0.00 s+0.00 s5 E2 w0.00 s+0.00 s5"))
         self.assertIsNone(b.saved)
+
+    def test_a_steady_offset_is_not_called_contact(self):
+        b = Bench(offset=0.3)                                  # a cable leaning on the cradle once the arm is over it
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("E0: 0.30 N at the waiting pose, +0.00 N more at the start, first contact step 5", out)
+        self.assertIn("looks like an offset", out)
+        self.assertNotIn("Raise --clear", out)
+        self.assertNotIn("already in contact", out)
+        self.assertIn("Next: python collect.py check", out)
 
     def test_touch_taught_too_low(self):
         b = Bench(surface=lambda u, v: 1.5)                    # the real surface is 1.5 mm above the taught touch
