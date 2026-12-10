@@ -355,7 +355,7 @@ class Check(unittest.TestCase):
     def test_obstacle_at_the_waiting_height(self):
         b = Bench(surface=lambda u, v: 13.0)
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("touches at the waiting height over E0, E2, E6, E4, centre", out)
+        self.assertIn("touches at the waiting height or on the way across over E0, E2, E6, E4, centre", out)
         self.assertIn("--clear from 12 to 16 mm", out)
         self.assertIn("--clear 16", out)
 
@@ -365,16 +365,39 @@ class Check(unittest.TestCase):
         self.assertIn("No contact within 40 steps (9.6 mm) over E0, E2, E6, E4, centre", out)
 
     def test_my_answers_count(self):
-        b = Bench(answers={"drag or slip": "y", "carrier touching the cradle": "y", "come in from above": "n",
+        b = Bench(answers={"drag or slip": "y", "touch the cradle": "p", "come in from above": "n",
                            "clear of the cradle": "n"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
         self.assertIn("dragged on the way up over E0, E2, E6, E4, centre", out)
         self.assertIn("Re-teach pose 5", out)
-        self.assertIn("carrier reached the cradle", out)
+        self.assertIn("carrier reached the cradle while pressing over E0, E2, E6, E4, centre", out)
         self.assertIn("--fmax", out)
         self.assertIn("first move still came in low", out)
-        self.assertIn("touches at the waiting height", out)
-        self.assertIn("cradle and dragged seen", b.notes[0][2])
+        self.assertIn("touches at the waiting height or on the way across", out)
+        self.assertIn("; cradle touched E0 press; ", b.notes[0][2])
+        self.assertIn("; drag E0, E2, E6, E4, centre.", b.notes[0][2])
+
+    def test_cradle_touched_on_the_way_across_means_more_clearance(self):
+        b = Bench(answers={"touch the cradle": "a"})
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("on the way across over E0, E2, E6, E4, centre. Raise --clear from 12 to 16 mm", out)
+        self.assertNotIn("while pressing", out)
+        self.assertIn("--clear 16", out.splitlines()[-1])
+
+    def test_cradle_touched_on_the_way_down_means_re_teaching(self):
+        b = Bench(answers={"touch the cradle": "d"})
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("touched the cradle on the way down to the start over E0, E2, E6, E4, centre", out)
+        self.assertIn("Re-teach those corners with the probe tip in the middle of the pad", out)
+        self.assertIn("--clear 12 --up 1", out.splitlines()[-1])      # settings stay, the poses are the problem
+
+    def test_unclear_answer_about_the_cradle_is_asked_again(self):
+        answers = iter(["y"])                                  # y is not one of the choices, so it asks again
+        b = Bench()
+        b.answer = lambda prompt: next(answers, "") if "touch the cradle" in prompt else ""
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("Enter for no, or a, d or p", out)
+        self.assertIn("Nothing to change", out)
 
     def test_gap_measures_the_lift_and_save_keeps_it(self):
         b = Bench(answers={"gap between the pad": "9"})        # 9 mm where 12 were planned: pose 5 is 6 mm up, not 8

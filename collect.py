@@ -600,6 +600,20 @@ def ask_mm(question):
             print("a number please, like 11 or 11.5")
 
 
+WHEN = {"a": "across", "d": "down", "p": "press"}
+
+
+def ask_when(question):
+    """Did it touch, and when: Enter or n for no, a on the way across, d on the way down, p while pressing."""
+    while True:
+        r = input(question + " [N/a/d/p: no, across, down, pressing] ").strip().lower()
+        if not r or r.startswith("n"):
+            return None
+        if r[0] in WHEN:
+            return WHEN[r[0]]
+        print("Enter for no, or a, d or p for when it touched")
+
+
 def geometry(c, arm, step_frac, clear):
     """What the taught poses imply for the press motion: resolution, room before the joint limits, how the lift is made up."""
     lift = np.array(c["lift"])
@@ -618,7 +632,8 @@ def advise(g, clear, up, a, pts, answers):
     """
     Turns what check measured and what I answered into the changes to make, and the settings to try next.
     Each point in pts has: name, f_wait, f_start, k_first (first step with contact: 0 at the start, None if none),
-    forces (one per step), why, clear_at_wait, cradle, dragged. answers may hold approach_ok, level, gap_mm.
+    forces (one per step), why, clear_at_wait, cradle (None, or "across", "down" or "press" for when the pad or
+    carrier touched the cradle), dragged. answers may hold approach_ok, level, gap_mm.
     Returns (lines, new) where new holds clear, up, step and maybe lift_mm.
     """
     out, info, new = [], [], dict(clear=clear, up=up, step=a.step)
@@ -627,13 +642,18 @@ def advise(g, clear, up, a, pts, answers):
     def names(sel):
         return ", ".join(p["name"] for p in pts if sel(p))
 
-    if any(p["f_wait"] > F_TOUCH or not p["clear_at_wait"] for p in pts):
+    low = names(lambda p: p["f_wait"] > F_TOUCH or not p["clear_at_wait"] or p["cradle"] == "across")
+    if low:
         want = min(clear + 4.0, g["max_clear"])
         new["clear"] = round(want, 1)
-        out.append(f"Something touches at the waiting height over "
-                   f"{names(lambda p: p['f_wait'] > F_TOUCH or not p['clear_at_wait'])}. Raise --clear from {clear:g} "
-                   f"to {new['clear']:g} mm" + (" (the most these poses allow)" if want < clear + 4.0 else "")
+        out.append(f"Something touches at the waiting height or on the way across over {low}. Raise --clear from "
+                   f"{clear:g} to {new['clear']:g} mm" + (" (the most these poses allow)" if want < clear + 4.0 else "")
                    + ". If the pad hangs at an angle there, re-teach pose 5 by lifting straight up with the pad level.")
+    if any(p["cradle"] == "down" for p in pts):
+        out.append(f"The pad or carrier touched the cradle on the way down to the start over "
+                   f"{names(lambda p: p['cradle'] == 'down')}: the taught touch is not straight above the probe there, or "
+                   f"the pad is tilted. Re-teach those corners with the probe tip in the middle of the pad, and check that "
+                   f"the pad sits level at the start pose.")
     hit = [p for p in pts if p["k_first"] is not None]
     if any(p["k_first"] == 0 for p in pts):
         new["up"] = round(up + 1.0, 1)
@@ -659,11 +679,12 @@ def advise(g, clear, up, a, pts, answers):
         out.append(f"No contact within {a.max_steps} steps ({a.max_steps * s:.1f} mm) over "
                    f"{names(lambda p: p['k_first'] is None)}: the taught touch is far above the surface there, or pose 5 "
                    f"is less than {g['lift_mm']:g} mm up. Re-teach those corners, or lower --up.")
-    if any(p["cradle"] for p in pts):
-        deep = max(len(p["forces"]) for p in pts if p["cradle"]) * s
-        out.append(f"The carrier reached the cradle over {names(lambda p: p['cradle'])}, after pressing up to {deep:.1f} mm "
-                   f"below the start. Make the press stop sooner: lower --fmax from {a.fmax:g} N or --max-steps from "
-                   f"{a.max_steps}, and check that the pad sits level over the probe at the start pose.")
+    if any(p["cradle"] == "press" for p in pts):
+        deep = max(len(p["forces"]) for p in pts if p["cradle"] == "press") * s
+        out.append(f"The carrier reached the cradle while pressing over {names(lambda p: p['cradle'] == 'press')}, after "
+                   f"going up to {deep:.1f} mm below the start. With the probe in the cradle that means the pad is pressed "
+                   f"at an angle or well off the probe tip. Make the press stop sooner: lower --fmax from {a.fmax:g} N or "
+                   f"--max-steps from {a.max_steps}, and check that the pad sits level over the probe at the start pose.")
     if any(p["dragged"] for p in pts) or answers.get("level") is False:
         how = (f"dragged on the way up over {names(lambda p: p['dragged'])}" if any(p["dragged"] for p in pts)
                else "tilts as it rises")
@@ -698,6 +719,7 @@ def advise(g, clear, up, a, pts, answers):
 def cmd_check(a):
     """
     Rehearses the press motion on the real arm, point by point, and tells me what to change.
+    The rig is set up exactly as for a press run: cartridge or dummy on the jaw, probe standing in the cradle.
     I watch the arm and answer a few questions; it watches the load cell, where anything that touches the
     cradle or the probe shows up. At the end it lists the settings to change and the poses to re-teach,
     and writes a summary to notes.csv.
@@ -734,7 +756,7 @@ def cmd_check(a):
             wait, start = t + mm(c, clear), t + mm(c, up)
             glide(arm, wait, seconds=0.8, steps=8)
             time.sleep(0.3)
-            p = dict(name=name, f_wait=force(), clear_at_wait=True, cradle=False, dragged=False)
+            p = dict(name=name, f_wait=force(), clear_at_wait=True, cradle=None, dragged=False)
             if not a.auto:
                 p["clear_at_wait"] = ask(f"{name}: is the pad clear of the cradle and the probe here?")
                 if n == 0:
@@ -746,7 +768,8 @@ def cmd_check(a):
             k = [i + 1 for i, f in enumerate(p["forces"]) if f > F_TOUCH]
             p["k_first"] = 0 if p["f_start"] > F_TOUCH else (k[0] if k else None)
             if not a.auto:
-                p["cradle"] = ask(f"{name}: is the carrier touching the cradle now?", "n")
+                p["cradle"] = ask_when(f"{name}: did the pad or carrier touch the cradle, or the side of the probe, "
+                                       f"at any point from the waiting pose to here?")
             glide(arm, wait, seconds=0.6, steps=8, settle=False)
             if not a.auto:
                 p["dragged"] = ask(f"{name}: did the pad drag or slip sideways on the way up?", "n")
@@ -769,10 +792,11 @@ def cmd_check(a):
         print(f" {i}. {line}")
     contact = " ".join(f"{p['name']} " + ("start" if p["k_first"] == 0 else f"s{p['k_first']}" if p["k_first"] else "none")
                        for p in pts)
-    flags = [k for k in ("cradle", "dragged") if any(p[k] for p in pts)]
+    flags = [f"cradle touched {p['name']} {p['cradle']}" for p in pts if p["cradle"]]
+    flags += [f"drag {names}" for names in [", ".join(p["name"] for p in pts if p["dragged"])] if names]
     add_row("notes.csv", ["date", "finger", "text"],
             [now(), a.finger, f"check: clear {clear:g} up {up:g} step {g['step_mm']:.2f} mm, first contact {contact}"
-             + (", " + " and ".join(flags) + " seen" if flags else "") + f". {lines[0]}"])
+             + ("; " + "; ".join(flags) if flags else "") + f". {lines[0]}"])
     if a.save:
         c["clear"], c["up"] = clear, up
         if "lift_mm" in new:
