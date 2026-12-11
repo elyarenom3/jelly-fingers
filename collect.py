@@ -16,10 +16,9 @@ Before the arm arrives (cartridge in the cradle on the load cell, stylus through
 
 With the arm (cartridge on the fixed jaw, probe standing in the cradle):
   python collect.py arm   --arm auto                        find the arm and print its joint angles
-  python collect.py teach --arm auto                        store the four corners by moving the limp arm by hand
+  python collect.py teach --arm auto [--show 40]            store the four corners by moving the limp arm by hand, then see each
   python collect.py check --arm auto --dev PORT             find the surface at each point, get told what to change, save it
   python collect.py adjust --across 2 --straight            fix the taught poses without the arm (--undo puts them back)
-  python collect.py adjust --mirror                         swap corners taught mirrored: E0 with E6, E2 with E4
   python collect.py press --arm auto --dev PORT --finger F01 --stage fresh --n 600 [--clear 12 --up 1]
   python collect.py grasp --arm auto --dev PORT --empty     store the angle where the anvil meets the bare pad
   python collect.py grasp --arm auto --dev PORT --mode touch|load|blind --tilt --object crisp --condition 4
@@ -55,8 +54,12 @@ CLEAR_MM = 12.0                  # press: the pad waits this far above the probe
 UP_MM = 1.0                      # press: each press starts this far above the taught touch, unless --up says otherwise
 STEP_MM = 0.24                   # press: each step down, mm
 HOVER_MM = 40.0                  # the first move of a run arrives this far above the waiting pose, if the joints allow it
+PARK_MM = 50.0                   # a run ends with the pad at least this far above E0: the next run's first move, made
+                                 # before the arm's sag is learned again, drops by that sag and must not reach the probe
+BIAS_MAX = 0.25                  # radians: the most the arm's weight is taken to pull any joint below where it is told
 F_TOUCH = 0.02                   # newtons: anything above this counts as contact
-F_GUARD = 0.05                   # newtons: a rise this big while the pad should move through air stops the arm
+F_GUARD = 0.05                   # newtons: a rise this big while the pad should move through air stops the arm, if it lasts
+CONFIRM_S = 0.3                  # seconds the arm stands still before the load cell is read again to confirm a touch
 TILT_DEG = 3.0                   # a lift that turns the gripper, roll or base by more than this is a tilt, not a lift
 MARGIN = 0.03                    # radians kept between a planned pose and a joint limit
 COARSE_MM = 1.0                  # check: how far below the surface something must be felt to count as touching there
@@ -66,6 +69,8 @@ FLAT_MM = 0.3                    # check: corners further than this from the sur
 BUMP_MM = 0.7                    # check: a point further than this from the fitted surface means it is not flat
 LIFT_MAX_MM = 60.0               # check: a gap that makes one lift higher than this was mistyped or mismeasured
 PITCH_DEG = 8.0                  # teach: corners where the gripper points more differently than this get taught again
+SHOW_MM = 40.0                   # teach: how far above each new corner the pad stops so I can see what is under it; the
+                                 # arm drops 25 mm or more once its motors are on, so much lower lands it on the corner
 SLANT_DEG = 5.0                  # check: a lift further than this from vertical slides the pad on the probe
 R_GUESS_MM = 270.0               # roughly how far the pad is from the base axis over the rig, when the arm gives no x, y
 GRID = [(i, j) for j in range(3) for i in range(4)]          # the 12 press points of the template
@@ -172,6 +177,8 @@ class Arm:
             raise SystemExit("No RoArm-M3 answered on " + (", ".join(ports) or "any port")
                              + ". Check the 12 V switch, try the other USB-C socket on the arm, close the Arduino Serial Monitor.")
         self.keys = list(self.KEYS)
+        self.target = None               # the last pose the arm was told to go to, as planned
+        self.bias = np.zeros(6)          # added to every pose sent, so the arm's weight does not leave it below it
 
     def _tx(self, cmd):
         self.ser.write((json.dumps(cmd) + "\n").encode())
@@ -198,41 +205,69 @@ class Arm:
         fb = self.feedback()
         return np.array([float(fb[k]) for k in self.FB])
 
-    def send(self, q, spd=0, acc=10):
-        """Sends six joint targets. spd is in encoder counts per second (0 means as fast as possible)."""
+    def _drive(self, q, spd, acc):
+        """Sends six joint targets exactly as given."""
         q = np.clip(np.asarray(q, dtype=float), self.LO, self.HI)
         cmd = {"T": 102}
         cmd.update({k: round(float(x), 4) for k, x in zip(self.KEYS, q)})
         cmd.update(spd=int(spd), acc=int(acc))
         self._tx(cmd)
 
-    def goto(self, q, seconds=1.0, fix=3):
+    def send(self, q, spd=0, acc=10):
         """
-        Moves to q and waits until the arm has stopped. Then nudges the command until the
-        encoders agree with q, because these servos stop a few counts short under load.
-        The gripper joint is sent but left out of the correction.
+        Sends six joint targets, plus the bias that goto learned, so the arm ends up at q and not below it.
+        spd is in encoder counts per second (0 means as fast as possible).
         """
-        q = np.clip(np.asarray(q, dtype=float), self.LO, self.HI)
-        counts = np.abs(q - self.read()).max() / self.COUNT
-        self.send(q, spd=int(np.clip(counts / max(seconds, 0.05), 60, 1500)), acc=30)
+        self.target = np.clip(np.asarray(q, dtype=float), self.LO, self.HI)
+        self._drive(self.target + self.bias, spd, acc)
+
+    def _wait(self, q=None, seconds=1.0):
+        """Waits until the arm has stopped moving, or has reached q, for at most 2 * seconds + 2."""
         end, prev, still = time.time() + 2 * seconds + 2.0, None, 0
         while time.time() < end:
             cur = self.read()
-            if np.abs(cur - q)[:5].max() < 0.01:
+            if q is not None and np.abs(cur - q)[:5].max() < 0.01:
                 break
             still = still + 1 if prev is not None and np.abs(cur - prev).max() < 1.5 * self.COUNT else 0
             if still >= 3:
                 break
             prev = cur
             time.sleep(0.03)
-        cmd = q.copy()
-        for _ in range(fix):
+
+    def goto(self, q, seconds=1.0, fix=3, learn=False):
+        """
+        Moves to q and waits until the arm has stopped. Then nudges the command until the encoders agree with q,
+        because the servos stop short under load: with the motors on, the arm's own weight holds it below where it
+        is told to go. learn=True, for a pose in free air only, keeps that nudge as the bias that every later
+        command carries, so the arm stays up where it is told instead of sagging between moves. A sag of 25 mm
+        needs more than a press step's nudge, so then it nudges up to BIAS_MAX from q, at least six times, and
+        lets the arm stop after each one; a nudge that would put the gripper below q means something is holding
+        it up, so it is not made.
+        The gripper joint is sent but left out of the correction.
+        """
+        q = np.clip(np.asarray(q, dtype=float), self.LO, self.HI)
+        counts = np.abs(q - self.read()).max() / self.COUNT
+        base = np.clip(q + self.bias, self.LO, self.HI)
+        self.target = q
+        self._drive(base, spd=int(np.clip(counts / max(seconds, 0.05), 60, 1500)), acc=30)
+        self._wait(q, seconds)
+        cmd = base.copy()
+        lo, hi = (q - BIAS_MAX, q + BIAS_MAX) if learn else (base - 0.08, base + 0.08)
+        for _ in range(max(fix, 6) if learn else fix):
             time.sleep(0.12)
             err = (q - self.read())[:5]
             if np.abs(err).max() < 2.5 * self.COUNT:
                 break
-            cmd[:5] = np.clip(cmd[:5] + 0.8 * err, q[:5] - 0.08, q[:5] + 0.08)
-            self.send(cmd, spd=200, acc=30)
+            nxt = cmd.copy()
+            nxt[:5] = np.clip(cmd[:5] + 0.8 * err, lo[:5], hi[:5])
+            if learn and gripper_rz(nxt)[1] < gripper_rz(q)[1] - 1.0:
+                break                                          # not pushing down on whatever holds the arm up
+            cmd = nxt
+            self._drive(cmd, spd=200, acc=30)
+            if learn:
+                self._wait(seconds=0.5)                        # read the next error only once the arm has stopped
+        if learn:
+            self.bias = np.r_[cmd[:5] - q[:5], 0.0]
 
     def gain(self, p):
         """Position gain of joints 1 to 5. The firmware starts at 16. A higher gain holds a pose more tightly."""
@@ -261,7 +296,7 @@ class Arm:
         print("warning: could not confirm that the motors are off")
 
     def stiff(self):
-        """Motors on, holding the pose the arm is in now."""
+        """Motors on, holding the pose the arm is in now. Until goto has learned the bias, it sags once let go."""
         self.send(self.read(), spd=300, acc=10)       # target = where it is, so nothing jumps
         self._tx({"T": 210, "cmd": 1})
         time.sleep(0.3)
@@ -429,26 +464,18 @@ def cmd_arm(a):
 
 
 CORNERS = ("E0", "E2", "E6", "E4")
-ACROSS = [2, 3, 0, 1]            # E0, E2, E6, E4, each swapped for the corner across the window from it
-CARRIER = """\
-my carrier on the arm, seen from above, the arm's base at the bottom (gel face down):
-    E6 ●──────● E0    jaw-tip end, away from the base
-       │      │
-       │      │ 28 mm
-       │      │
-    E4 ●──────● E2    gripper end, toward the base
-        14 mm
-Seen from below, on the gel side, left and right swap: E0 is then on the left.
-The probe stays put, so the arm moves the other way to bring a corner over it: it pulls in
-for E0 and E6, reaches out for E2 and E4, and turns clockwise (seen from above) for E6 and E4."""
-CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), at the jaw-tip end of the pad, on the right seen from above; probe just "
-                  "touching the skin",
-                  f"corner nearest E2 (u=1 v=0), at the gripper end, {WIN_L:g} mm along the jaw from E0 (reach the "
-                  f"arm out); just touching",
-                  f"corner nearest E6 (u=0 v=1), beside E0 at the jaw-tip end, {WIN_W:g} mm across (turn the arm "
-                  f"clockwise at the base, seen from above); just touching",
-                  "corner nearest E4 (u=1 v=1), beside E2 at the gripper end, diagonally opposite E0 (from E2, turn "
-                  "clockwise seen from above); just touching"]
+CORNER_UV = ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))
+CARRIER = f"""\
+Each corner of the window is named after the lead beside it on the carrier:
+    E0, E1, E2 run along one long side and E6, E5, E4 along the other; E7 sits between E0 and E6, E3 between E2 and E4.
+    E0 to E2 is {WIN_L:g} mm, along the jaw. E0 to E6 is {WIN_W:g} mm, across it. E4 is diagonally opposite E0.
+Find each corner by its lead, not by left and right: left and right swap between looking from above and from the gel side."""
+CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), beside the E0 lead; probe tip just touching the skin",
+                  f"corner nearest E2 (u=1 v=0), beside the E2 lead, {WIN_L:g} mm from E0 along the jaw with E1 halfway; "
+                  f"just touching",
+                  f"corner nearest E6 (u=0 v=1), beside the E6 lead, {WIN_W:g} mm from E0 across the jaw with E7 between; "
+                  f"just touching",
+                  "corner nearest E4 (u=1 v=1), beside the E4 lead, diagonally opposite E0; just touching"]
 
 # The arm's own geometry in mm, as its firmware uses it to report x, y, z: it matches the x, y, z of eight of my
 # taught poses to a millionth of a mm. Shoulder, elbow and wrist turn about parallel axes, angles from straight up.
@@ -568,7 +595,9 @@ def corner_problem(corners, spots):
     """
     What is grossly wrong with four taught corners, in words, or None. The x, y, z the arm reports belong to a
     point on the gripper, not to the pad, so a few degrees of tilt between corners shifts them by several mm:
-    only mistakes far beyond that count, such as a corner on top of another or two corners swapped.
+    only mistakes far beyond that count, such as a corner on top of another or two corners swapped. Nothing here
+    says which way round the window should be: corners taught mirrored pass, and only looking tells, which is
+    why teach shows each corner before saving.
     """
     span, need = base_turn(corners, spots)
     msgs = []
@@ -582,29 +611,24 @@ def corner_problem(corners, spots):
         msgs.append(f"The four corners differ by only {span:.1f} degrees at the base. The window is {WIN_W:g} mm wide, which "
                     f"at this reach takes about {need:.0f} degrees, so the corners across the window sit almost on top of "
                     f"the near ones and presses there land on the wrong side. Turn the whole arm at the base to reach them.")
-    b = np.asarray(corners, dtype=float)[:, 0]
-    turn = float(np.degrees((b[2] - b[0]) + (b[3] - b[1])) / 2)   # the base turn from E0 and E2 to E6 and E4
-    if turn > 0.25 * need:
-        msgs.append(f"E6 and E4 are on the wrong side of E0 and E2: the arm turned {turn:.1f} degrees anticlockwise (seen "
-                    f"from above) to reach them, but on my carriers it turns clockwise, as in my 11 Dec teach that check "
-                    f"confirmed. Most likely the pad was read from the gel side, where left and right swap, so each corner "
-                    f"went where the one across from it should be: E0 where E6 is, E2 where E4 is. Teach them again "
-                    f"looking from above, or keep them and swap them with 'python collect.py adjust --mirror'.")
     if spots:
         s = np.asarray(spots, dtype=float)
         along, across = float(np.hypot(*(s[1] - s[0])[:2])), float(np.hypot(*(s[2] - s[0])[:2]))
         if not 0.5 * WIN_L <= along <= 1.6 * WIN_L or not 0.5 * WIN_W <= across <= 1.6 * WIN_W:
             msgs.append(f"The arm puts E0 to E2 at {along:.1f} mm (window {WIN_L:g}) and E0 to E6 at {across:.1f} mm "
                         f"(window {WIN_W:g}): the corners do not span the window.")
+        ring = s[[0, 1, 3, 2], :2]                             # E0, E2, E4, E6: round the window in turn
+        side = np.roll(ring, -1, axis=0) - ring
+        nxt = np.roll(side, -1, axis=0)
+        bend = side[:, 0] * nxt[:, 1] - side[:, 1] * nxt[:, 0]   # which way the outline bends at each corner
+        if not (np.all(bend > 0) or np.all(bend < 0)):
+            msgs.append("Going E0, E2, E4, E6 the corners do not run round the window but cross over it, as when two "
+                        "of them are swapped, such as E2 with E4, or E6 with E4.")
         r = np.hypot(s[:, 0], s[:, 1])                         # distance from the base axis
-        out = float((r[1] - r[0]) + (r[3] - r[2])) / 2         # how much further out the arm is for E2 and E4
-        if out < -0.5 * WIN_L:
-            msgs.append(f"The arm reaches {-out:.0f} mm further out for E0 and E6 than for E2 and E4. On my carriers E0 "
-                        f"and E6 are at the jaw-tip end, so the arm reaches out to bring E2 and E4 over the probe: E0 "
-                        f"and E2, and E6 and E4, were swapped.")
-        elif out < 0.5 * WIN_L:
-            msgs.append(f"From E0 to E2 the arm should reach about {WIN_L:g} mm further out along the jaw, but it moves "
-                        f"{abs(out):.0f} mm {'out' if out >= 0 else 'in'}: E2 is {WIN_L:g} mm along the jaw from E0.")
+        out = float((r[1] - r[0]) + (r[3] - r[2])) / 2         # how far the arm reaches in or out from E0 to E2
+        if abs(out) < 0.5 * WIN_L:
+            msgs.append(f"From E0 to E2 the arm should reach about {WIN_L:g} mm in or out along the jaw, but it moves "
+                        f"{abs(out):.0f} mm: E2 is {WIN_L:g} mm along the jaw from E0, and E6 is {WIN_W:g} mm across it.")
     return " ".join(msgs) or None
 
 
@@ -619,36 +643,72 @@ def corner_report(spots):
     print(f"from the arm, roughly: E0 to E2 {along:.1f} mm (window {WIN_L:g}), E0 to E6 {across:.1f} mm (window {WIN_W:g})")
 
 
+def show_corners(arm, c, height=SHOW_MM):
+    """
+    With the motors on, brings the pad height mm straight above each corner in c in turn and asks whether the probe
+    stands under the corner of that name. Ends above E4, 20 mm higher and at least PARK_MM up, as every run ends.
+    Returns the names of the corners where it did not.
+    """
+    wrong, q = [], None
+    if arm.target is not None:                                 # back up to where I let go of it, learning its sag
+        arm.goto(arm.target, seconds=0.5, fix=6, learn=True)
+    for n, (name, (u, v)) in enumerate(zip(CORNERS, CORNER_UV)):
+        q = touch_pose(c, u, v) + mm(c, height)
+        if n == 0:
+            approach(arm, c, q)                                # from above, then straight down
+        else:
+            glide(arm, q, seconds=1.5, steps=15)
+        if ask_yn(f"{name}: is the probe tip right under the {name} corner of the window, about {height:g} mm below "
+                  f"the pad?") == "n":
+            wrong.append(name)
+    glide(arm, q + mm(c, min(max(20.0, PARK_MM - height), room_mm(arm, q, c))), seconds=1.0, steps=10)
+    return wrong
+
+
 def cmd_teach(a):
     """
     Stores the four corners of the window, taught by moving the limp arm by hand. The lift is not taught: it comes
-    from the arm's own geometry, LIFT_MM straight up with the gripper keeping its angle.
+    from the arm's own geometry, LIFT_MM straight up with the gripper keeping its angle. Before saving, the arm
+    shows each corner from --show mm above, and nothing is saved unless the probe stood under every one.
     """
+    if a.show < 10.0:
+        raise SystemExit(f"--show is how far above each corner the arm shows it, in mm, at least 10 (default {SHOW_MM:g}): "
+                         f"the arm drops once its motors are on")
     arm, c = Arm(a.arm), cfg_load()
-    print("The arm may drive itself to its start pose before the motors let go. Keep hands and the rig clear,")
-    print("then catch the forearm as soon as it stops.")
-    input("Press Enter to switch the motors off.")
-    arm.limp()
     print(CARRIER)
     while True:
-        corners, spots = [], []
-        for nm in CORNER_PROMPTS:
-            input(f"Move the arm by hand to: {nm}. Hold it still and press Enter.")
-            q, xyz = hold_still(arm)
-            corners.append(q)
-            spots.append(xyz)
-        spots = None if any(s is None for s in spots) else spots
-        problem = corner_problem(corners, spots)
-        if problem is None:
+        print("The arm may drive itself to its start pose before the motors let go. Keep hands and the rig clear,")
+        print("then catch the forearm as soon as it stops.")
+        input("Press Enter to switch the motors off.")
+        arm.limp()
+        while True:
+            corners, spots = [], []
+            for nm in CORNER_PROMPTS:
+                input(f"Move the arm by hand to: {nm}. Hold it still and press Enter.")
+                q, xyz = hold_still(arm)
+                corners.append(q)
+                spots.append(xyz)
+            spots = None if any(s is None for s in spots) else spots
+            problem = corner_problem(corners, spots)
+            if problem is None:
+                break
+            print(problem)
+            if not ask("Teach the four corners again?"):
+                break
+        input("Lift the arm about 5 cm above the probe and hold it there. Press Enter and the motors lock again.")
+        arm.stiff()
+        p = np.array(corners)
+        p[:, 5] = G_OPEN                                       # the gripper stays wide open in every press pose
+        lift = vertical_lift(p)
+        input(f"Let go of the arm and keep hands clear: it may drop a little, then it comes back up and shows each corner "
+              f"from {a.show:g} mm above. Press Enter.")
+        wrong = show_corners(arm, dict(touch=p.tolist(), lift=lift.tolist(), lift_mm=LIFT_MM), a.show)
+        if not wrong:
             break
-        print(problem)
+        print(f"The probe was not under {', '.join(wrong)}, so these corners are not saved.")
         if not ask("Teach the four corners again?"):
-            break
-    input("Lift the arm clear of the probe and hold it there. Press Enter and the motors lock again.")
-    arm.stiff()
-    p = np.array(corners)
-    p[:, 5] = G_OPEN                                           # the gripper stays wide open in every press pose
-    lift = vertical_lift(p)
+            arm.close()
+            raise SystemExit(f"Nothing saved: {CFG} keeps the corners it had.")
     c["touch"], c["keys"], c["lift"], c["lift_mm"] = p.tolist(), arm.keys, lift.tolist(), LIFT_MM
     for k in ("touch_taught", "contact", "before_adjust"):     # all about corners taught before these
         c.pop(k, None)
@@ -704,12 +764,13 @@ def glide(arm, q, seconds=3.0, steps=30, settle=True, guard=None):
     Moves to q in small steps along a straight line in joint space, so every joint arrives together.
     One big move command runs every servo at the same speed, so the joints with small changes finish
     early, and the last ones to finish swing the pad in from the side or drag it across the rig.
-    settle=True ends with a goto, which corrects the last few counts. The press steps correct themselves.
+    settle=True ends with a goto, which corrects the last few counts and learns how far the arm sags there, so
+    every later move allows for it: only for moves that end in free air. The press steps correct themselves.
     guard, when given, is called after every step: when it returns True the arm holds where it is and glide
     returns False. Otherwise glide returns True.
     """
     q = np.clip(np.asarray(q, dtype=float), arm.LO, arm.HI)
-    q0 = arm.read()
+    q0 = arm.target if arm.target is not None else arm.read()  # from where it was told to be, not where it sags to
     dt = seconds / steps
     spd = np.abs(q - q0).max() / steps / arm.COUNT / dt * 1.3          # counts per second for the busiest joint
     for k in range(1, steps + 1):
@@ -719,7 +780,7 @@ def glide(arm, q, seconds=3.0, steps=30, settle=True, guard=None):
             arm.send(arm.read(), spd=300, acc=30)              # hold where it is now
             return False
     if settle:
-        arm.goto(q, seconds=0.5)
+        arm.goto(q, seconds=0.5, learn=True)
     return True
 
 
@@ -729,24 +790,42 @@ class Blocked(Exception):
 
 def guarded(arm, dev, c, q, seconds, steps, where):
     """
-    glide to q, settling at the end, while watching the load cell. If it rises more than F_GUARD above where it
-    read at the start of the move, the arm holds and Blocked says how much it felt and where.
+    glide to q, settling at the end, while watching the load cell. When it reads more than F_GUARD above where it
+    read at the start of the move, no further step is sent: the arm finishes the one it is on and stands still for
+    CONFIRM_S, and the load cell is read again. A touch still presses then; a jolt, or a burst of electrical noise
+    while the motors drive, has passed, and the move goes on. Only when the second reading is above F_GUARD too
+    does the arm hold, and Blocked says what it felt and where. Returns the first readings that did not last, in
+    newtons above the start of the move.
     """
-    ref = float(np.mean([dev.load_raw() for _ in range(2)]))
-    felt = []
+    ref = float(np.median([dev.load_raw() for _ in range(3)]))
+    jolts, felt = [], []
+
+    def rise():
+        return (float(dev.load_raw()) - ref) / c["hx_per_n"]
 
     def guard():
-        felt.append((float(dev.load_raw()) - ref) / c["hx_per_n"])
-        return felt[-1] > F_GUARD
+        f = rise()
+        if f <= F_GUARD:
+            return False
+        time.sleep(CONFIRM_S)
+        again = rise()
+        if again > F_GUARD:
+            felt.append((f, again))
+            return True
+        jolts.append(f)
+        return False
 
     if not glide(arm, q, seconds=seconds, steps=steps, guard=guard):
-        raise Blocked(f"the load cell felt {felt[-1]:.2f} N {where}")
+        f, again = felt[-1]
+        raise Blocked(f"the load cell felt {f:.2f} N {where}, and still {again:.2f} N with the arm standing still")
+    return jolts
 
 
 def approach(arm, c, wait, dev=None):
     """
     From wherever the arm is: up and over to HOVER_MM above the waiting pose over E0, then down along the lift.
-    With dev, the way down watches the load cell and stops if anything touches.
+    With dev, the way down watches the load cell and stops if anything touches, and the load cell jumps that did
+    not last are returned.
     """
     hover = min(HOVER_MM, room_mm(arm, wait, c))
     if hover < HOVER_MM - 0.5:
@@ -754,8 +833,8 @@ def approach(arm, c, wait, dev=None):
     glide(arm, wait + mm(c, hover), seconds=4.0, steps=40)
     if dev is None:
         glide(arm, wait, seconds=1.5, steps=15)
-    else:
-        guarded(arm, dev, c, wait, 0.075 * hover, max(int(hover), 1), "on the way down to the waiting pose over E0")
+        return []
+    return guarded(arm, dev, c, wait, 0.075 * hover, max(int(hover), 1), "on the way down to the waiting pose over E0")
 
 
 def press_gain(a, c):
@@ -772,11 +851,12 @@ def raise_gain(arm, p):
 
 def park(arm, c, clear, extra=0.0):
     """
-    Straight up along the lift from wherever the arm stopped, then across to wait over E0. extra raises both by
-    that many mm, for when something touched at the waiting height.
+    Straight up along the lift from wherever the arm stopped, then across to wait over E0, at least PARK_MM up.
+    extra raises both by that many mm, for when something touched at the waiting height.
     """
     glide(arm, arm.read() + mm(c, clear + extra), seconds=0.6, steps=8, settle=False)
-    glide(arm, touch_pose(c, 0, 0) + mm(c, clear + extra), seconds=1.0, steps=10)
+    e0 = touch_pose(c, 0, 0)
+    glide(arm, e0 + mm(c, min(max(clear + extra, PARK_MM), room_mm(arm, e0, c))), seconds=1.0, steps=10)
 
 
 def press_heights(a, c, arm):
@@ -826,9 +906,9 @@ def cmd_press(a):
           f"and steps down {a.step:g} mm at a time" + (f", servo gain {gain}" if gain > 16 else ""))
     log = Log(a.out or f"presses_{a.finger}.csv")
     rng = np.random.default_rng()
-    stopped = None
+    stopped, jolts = None, []
     try:
-        approach(arm, c, touch_pose(c, 0, 0) + mm(c, clear), dev)  # up and over the rig, then down, watching the load cell
+        jolts += approach(arm, c, touch_pose(c, 0, 0) + mm(c, clear), dev)  # up and over the rig, then down, watching
         raise_gain(arm, gain)
         press0 = int(time.time())                              # unique press ids across runs
         for n in range(a.n):
@@ -838,9 +918,9 @@ def cmd_press(a):
                 u, v = rng.random(2)
             t = touch_pose(c, u, v)
             wait, start = t + mm(c, clear), t + mm(c, up)
-            guarded(arm, dev, c, wait, 0.8, 8, f"on the way across to u={u:.2f} v={v:.2f}")  # every joint together
+            jolts += guarded(arm, dev, c, wait, 0.8, 8, f"on the way across to u={u:.2f} v={v:.2f}")  # every joint together
             time.sleep(0.3)
-            zero = np.mean([dev.load_raw() for _ in range(5)])                 # re-zero every press
+            zero = np.median([dev.load_raw() for _ in range(5)])               # re-zero every press, past any jolt
             temp, rh = env(dev)
             meta = dict(finger=a.finger, stage=a.stage, press=press0 + n, u=u, v=v,
                         x_mm=u * WIN_L, y_mm=v * WIN_W, temp_c=temp, rh=rh)
@@ -867,9 +947,18 @@ def cmd_press(a):
             arm.gain_reset()
         arm.close()
         file_summary(log.f.name, a.finger)
+    if jolts:
+        print(jolt_words(jolts))
     if stopped:
         raise SystemExit(f"Stopped: {stopped}. The pad should move through air there, so something is in its way or the "
                          f"corners sit below the surface. Run check before pressing again.")
+
+
+def jolt_words(jolts):
+    """What the load cell jumps that did not last mean, in words."""
+    return (f"The load cell jumped {len(jolts)} time{'s' if len(jolts) > 1 else ''} while the arm moved, up to "
+            f"{max(jolts):.2f} N, and read normally again each time once the arm stood still, so nothing stayed pressed "
+            f"and the arm carried on. If I saw nothing touch, these were jolts or electrical noise from the motors.")
 
 
 POINTS = [("E0", 0.0, 0.0), ("E2", 1.0, 0.0), ("E6", 0.0, 1.0), ("E4", 1.0, 1.0), ("centre", 0.5, 0.5)]
@@ -958,15 +1047,17 @@ def find_surface(arm, dev, c, a, t, clear, zero):
     Comes down from the waiting pose over touch pose t in one slow, smooth move, a.step mm at a time without
     stopping, reading the load cell after every step, and stops at the first touch. From there it presses on in
     press steps to the force limit, as a press would, so it touches the probe once.
+    A reading above F_TOUCH counts as the touch only when the next one, taken without moving further, is above it
+    too: a jolt or a burst of noise has passed by then, a touch presses as hard or harder.
     Returns surface (mm above the taught touch where the arm was told to be, half a step above the step that first
     felt it; None if nothing was felt down to SEARCH_MM below the taught touch), sag (how much lower than that the
-    encoders put the pad at that moment), forces (one per press step), why it stopped, and stiff (newtons per mm
-    while pressing, None with fewer than two readings).
+    encoders put the pad at that moment), forces (one per press step), why it stopped, stiff (newtons per mm
+    while pressing, None with fewer than two readings), and jolts (readings above F_TOUCH that did not last).
     """
     def force():
         return (float(dev.load_raw()) - zero) / c["hx_per_n"]
 
-    r = dict(surface=None, sag=None, forces=[], why="nothing felt", stiff=None)
+    r = dict(surface=None, sag=None, forces=[], why="nothing felt", stiff=None, jolts=[])
     dt = DESCENT_DT
     spd = int(np.clip(np.abs(mm(c, a.step)).max() / arm.COUNT / dt * 1.3, 40, 1500))
     hit, first = None, 0.0
@@ -976,8 +1067,11 @@ def find_surface(arm, dev, c, a, t, clear, zero):
         time.sleep(dt)
         f = force()
         if f > F_TOUCH:
-            hit, first = h, f
-            break
+            again = force()                                    # no new step meanwhile
+            if again > F_TOUCH:
+                hit, first = h, again
+                break
+            r["jolts"].append(f)
     if hit is None:
         return r
     r["sag"] = hit - height_of(c, t, arm.read())
@@ -1063,8 +1157,8 @@ def advise(g, clear, up, a, pts, answers):
                    + (f"The four taught corners differ by only {g['base_span']:.1f} degrees at the base, but the window is "
                       f"{WIN_W:g} mm wide, about {g['base_need']:.0f} degrees at this reach: the corners across the window "
                       f"sit almost on top of the near ones. " if narrow else "")
-                   + "Re-teach the corners with 'python collect.py teach', turning the arm clockwise at the base (seen "
-                     "from above) to reach E6 and E4 across the window.")
+                   + "Re-teach the corners with 'python collect.py teach', finding each one by the lead beside it; "
+                     "teach shows each corner from above before it saves them.")
     if g["tilt_deg"] > TILT_DEG:
         new["next"] = "corners" if new["next"] == "corners" else "straight"
         out.append(f"The lift turns the {g['tilt_joint']} by {g['tilt_deg']:.0f} degrees as it rises, so the pad tilts and "
@@ -1230,27 +1324,31 @@ def cmd_check(a):
     print(f"waiting {clear:g} mm up, coming down slowly to the surface and pressing on from there in steps of "
           f"{a.step:g} mm; the first move hovers {g['hover']:.0f} mm above the waiting pose"
           + (f"; servo gain {gain}" if gain > 16 else ""))
-    zero = np.array([dev.load_raw() for _ in range(10)], dtype=float)
-    noise = zero.std() / c["hx_per_n"]
-    zero = zero.mean()
+    rest = np.array([dev.load_raw() for _ in range(10)], dtype=float)
+    zero = float(np.median(rest))
+    off = np.abs(rest - zero) / c["hx_per_n"]
+    noise = 1.4826 * float(np.median(off))                     # the spread of the readings, past any jump
+    jumps = off[off > F_TOUCH]
     print(f"load cell noise {1000 * noise:.1f} mN, contact threshold {1000 * F_TOUCH:.0f} mN"
-          + (" (noisy: contact readings near the threshold may be wrong)" if 3 * noise > F_TOUCH else ""))
+          + (" (noisy: contact readings near the threshold may be wrong)" if 3 * noise > F_TOUCH else "")
+          + (f"; {len(jumps)} of 10 readings with the arm standing still jumped, by up to {jumps.max():.2f} N"
+             if len(jumps) else ""))
 
     def force(zero_at, n=3):
-        return float(np.mean([dev.load_raw() for _ in range(n)]) - zero_at) / c["hx_per_n"]
+        return float(np.median([dev.load_raw() for _ in range(n)]) - zero_at) / c["hx_per_n"]
 
     points = [(f"({i},{j})", *grid_uv(i, j)) for i, j in GRID] if a.grid else POINTS
-    answers, pts, k, stopped = {}, [], 1.0, None
+    answers, pts, k, stopped, jolts = {}, [], 1.0, None, []
     print("Hands clear: the arm goes up and over to the waiting pose over E0.")
     try:
-        approach(arm, c, touch_pose(c, 0, 0) + mm(c, clear), dev)
+        jolts += approach(arm, c, touch_pose(c, 0, 0) + mm(c, clear), dev)
         raise_gain(arm, gain)
         if not a.auto:
             answers["approach_ok"] = ask("Did the arm come in from above, without touching the rig?")
         for n, (name, u, v) in enumerate(points):
             t = touch_pose(c, u, v)
             wait = t + mm(c, clear)
-            guarded(arm, dev, c, wait, 0.8, 8, f"on the way across to the waiting pose over {name}")
+            jolts += guarded(arm, dev, c, wait, 0.8, 8, f"on the way across to the waiting pose over {name}")
             time.sleep(0.3)
             p = dict(name=name, u=u, v=v, f_wait=force(zero), clear_at_wait=True, landed=None, cradle=None, dragged=False)
             zero_here = zero + p["f_wait"] * c["hx_per_n"]      # like press, which zeros again at every waiting pose
@@ -1259,6 +1357,7 @@ def cmd_check(a):
                 if n == 0:
                     answers["gap_mm"] = ask_mm(f"{name}: gap between the pad and the probe tip, in mm")
             p.update(find_surface(arm, dev, c, a, t, clear, zero_here))
+            jolts += p["jolts"]
             if not a.auto:
                 p["landed"] = ask_where(name)
                 p["cradle"] = ask_when(f"{name}: did the pad or carrier touch the cradle, or the side of the probe, "
@@ -1284,12 +1383,22 @@ def cmd_check(a):
             arm.gain_reset()
     drift = force(zero, 5)
     arm.close()
+    if jolts:
+        print(jolt_words(jolts))
     if stopped:
-        print(f"\nStopped: {stopped}. The pad should move through air there. Look at what touched: if it was the pad on "
-              f"the probe, the corners sit below the surface; run check again with a higher --clear, for example "
-              f"--clear {clear + 20:g}, so it can find the surface from above.")
+        if drift > F_GUARD:
+            after = (f"With the arm lifted well clear the load cell still reads {drift:.2f} N above its zero, so the pad "
+                     f"may not have touched anything: something else presses on the cradle or pulls on it, such as a "
+                     f"cable, or the cradle moved. Look at the cradle and its cables before anything else.")
+        else:
+            after = (f"With the arm lifted clear the load cell is back to {drift:.2f} N, so something the arm carries, the "
+                     f"pad, the carrier or the open jaw, pressed on the probe or the cradle there. Look at what touched: if "
+                     f"it was the pad on the probe, the corners sit below the surface; run check again with a higher "
+                     f"--clear, for example --clear {clear + 20:g}, so it can find the surface from above.")
+        print(f"\nStopped: {stopped}. The pad should move through air there. {after}")
         add_row("notes.csv", ["date", "finger", "text"],
-                [now(), a.finger, f"check stopped: {stopped} (clear {clear:g} up {up:g}, lift {g['lift_mm']:g} mm)"])
+                [now(), a.finger, f"check stopped: {stopped}; {drift:.2f} N once lifted clear (clear {clear:g} up {up:g}, "
+                                  f"lift {g['lift_mm']:g} mm" + (f", {len(jolts)} jolts passed" if jolts else "") + ")"])
         return
     if abs(drift) > F_TOUCH:
         print(f"the load cell zero moved by {1000 * drift:.0f} mN during the check, so readings near the threshold are uncertain")
@@ -1311,6 +1420,9 @@ def cmd_check(a):
             c["touch"] = [(np.array(t) + mm(c, h)).tolist() for t, h in zip(c["touch"], new["corners"])]
             c.pop("touch_xyz", None)
             saved.append("corners moved onto the surface (the taught ones are kept as touch_taught)")
+            if g["geometric"]:                                 # straight up where the corners are now: the old lift was
+                c["lift"], c["lift_mm"] = vertical_lift(c["touch"]).tolist(), LIFT_MM   # worked out where they were
+                saved.append(f"lift worked out again, {LIFT_MM:g} mm straight up over the moved corners")
         if "lift_mm" in new:
             c["lift_mm"] = new["lift_mm"]
             saved.append(f"lift_mm {new['lift_mm']:g}")
@@ -1333,6 +1445,7 @@ def cmd_check(a):
              + (f" (gap says {new['lift_mm']:g})" if "lift_mm" in new else "")
              + f", base span {g['base_span']:.1f} deg, surface vs taught touch {surf} mm"
              + (f", {np.median(st):.2f} N/mm" if st else "")
+             + (f", {len(jolts)} load cell jolts passed (up to {max(jolts):.2f} N)" if jolts else "")
              + ("; " + "; ".join(flags) if flags else "") + ("; saved" if save else "") + f". {lines[0]}"])
     teach = f"python collect.py teach --arm {a.arm}"
     opts = (f"--clear {new['clear']:g} --up {new['up']:g}" + (f" --max-steps {new['max_steps']}"
@@ -1375,8 +1488,7 @@ def cmd_adjust(a):
     Changes the taught poses without the arm, and keeps the previous ones so --undo puts them back.
     --across MM moves E6 and E4 that much further from E0 and E2, and --along MM moves E2 and E4 that much further
     from E0 and E6, each along the direction it was taught in. --straight moves the corners up to where the probe
-    meets the pad and replaces the lift with one that goes straight up, from the arm's geometry. --mirror swaps
-    each corner with the one across the window, for corners taught with the pad read mirrored.
+    meets the pad and replaces the lift with one that goes straight up, from the arm's geometry.
     """
     c = cfg_load()
     need(c, "touch", "run 'python collect.py teach' first")
@@ -1389,12 +1501,8 @@ def cmd_adjust(a):
         cfg_save(c)
         print(f"put back the poses from before the last adjust in {CFG}")
         return
-    if not (a.across or a.along or a.straight or a.mirror):
-        raise SystemExit("Say what to change: --across MM, --along MM, --straight and/or --mirror. --undo puts the last "
-                         "change back.")
-    if a.mirror and (a.across or a.along):
-        raise SystemExit("--mirror swaps the corners' names, so --across and --along would move different corners "
-                         "before and after it. Run them one at a time.")
+    if not (a.across or a.along or a.straight):
+        raise SystemExit("Say what to change: --across MM, --along MM and/or --straight. --undo puts the last change back.")
     before = {k: copy.deepcopy(c[k]) for k in KEPT if k in c}
     t = np.array(c["touch"])
     done = []
@@ -1410,7 +1518,7 @@ def cmd_adjust(a):
         c["touch"] = t.tolist()
         c.pop("touch_xyz", None)                           # the arm's positions were for the old corners
     if a.straight:
-        heights = contact_heights(a, c)                    # in the corners' order before any --mirror
+        heights = contact_heights(a, c)
         t = np.array(c["touch"]) + np.array([mm(c, h) for h in heights])   # onto where the probe meets the pad
         was = lift_words(t.mean(axis=0), c["lift"])
         c["touch"] = t.tolist()
@@ -1421,14 +1529,6 @@ def cmd_adjust(a):
         done.append("the corners moved up to where the probe meets the pad ("
                     + ", ".join(f"{n} {h:+.1f}" for n, h in zip(CORNERS, heights)) + f" mm along the old lift); the "
                     f"lift went {was}, and now goes {LIFT_MM:g} mm straight up, from the arm's geometry")
-    if a.mirror:
-        c["touch"] = [c["touch"][i] for i in ACROSS]
-        for k in ("touch_xyz", "touch_taught"):
-            if k in c:
-                c[k] = [c[k][i] for i in ACROSS]
-        if "contact" in c:
-            c["contact"]["heights"] = [c["contact"]["heights"][i] for i in ACROSS]
-        done.append("each corner swapped with the one across the window: E0 with E6, E2 with E4")
     c["before_adjust"] = before
     cfg_save(c)
     print(f"saved to {CFG}: " + "; ".join(done) + ". 'python collect.py adjust --undo' puts the previous poses back.")
@@ -1579,8 +1679,9 @@ def parser():
         p.add_argument("--along", type=float, default=0.0, help="adjust: move E2 and E4 this many mm further from E0 and E6")
         p.add_argument("--straight", action="store_true", help="adjust: replace the lift with one straight up, from the "
                                                                 "arm's geometry")
-        p.add_argument("--mirror", action="store_true", help="adjust: swap corners taught mirrored, E0 with E6 and E2 with E4")
         p.add_argument("--undo", action="store_true", help="adjust: put back the poses from before the last adjust")
+        p.add_argument("--show", type=float, default=SHOW_MM, help=f"teach: how far above each new corner the arm shows it, "
+                                                                    f"mm (default {SHOW_MM:g})")
         p.add_argument("--contact", help="adjust: with --straight, where the probe meets the pad above E0,E2,E6,E4, in mm "
                                          "along the lift, as check prints it (check --save records it instead)")
         p.add_argument("--save", action="store_true",
