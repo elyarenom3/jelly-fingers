@@ -20,6 +20,7 @@ With the arm (cartridge on the fixed jaw, probe standing in the cradle):
   python collect.py teach --arm auto --lift-only            keep the four corners, teach only the lifted pose again
   python collect.py teach --arm auto --corners-only         keep the lifted pose, teach only the four corners again
   python collect.py check --arm auto --dev PORT             find the surface at each point, get told what to change, save it
+  python collect.py adjust --across 2 --straight            fix the taught poses without the arm (--undo puts them back)
   python collect.py press --arm auto --dev PORT --finger F01 --stage fresh --n 600 [--clear 12 --up 1]
   python collect.py grasp --arm auto --dev PORT --empty     store the angle where the anvil meets the bare pad
   python collect.py grasp --arm auto --dev PORT --mode touch|load|blind --tilt --object crisp --condition 4
@@ -36,6 +37,7 @@ Files this script writes, all in the folder I run it from:
 Arm positions are joint angles in radians, read from and sent to the arm's own firmware.
 """
 import argparse
+import copy
 import csv
 import json
 import os
@@ -447,9 +449,26 @@ CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), at the jaw-tip end of the pad; p
 
 
 def lift_tilt(lift):
-    """How far a lift turns the wrist or the roll, in degrees, and which of the two. A straight lift turns neither."""
-    j = 3 if abs(lift[3]) >= abs(lift[4]) else 4
-    return abs(float(np.degrees(lift[j]))), ("wrist", "roll")[j - 3]
+    """
+    How far a lift turns the gripper, in degrees, and which way: its angle (shoulder + elbow + wrist, which turn
+    about parallel axes), the roll, or the base. A straight lift turns none of them: the pad goes up without
+    tilting or swinging sideways.
+    """
+    d = np.degrees(np.asarray(lift, dtype=float)[:5])
+    turns = {"gripper's angle": d[1] + d[2] + d[3], "roll": d[4], "base": d[0]}
+    name = max(turns, key=lambda k: abs(turns[k]))
+    return abs(float(turns[name])), name
+
+
+def straight_lift(lift):
+    """
+    The taught lift with its shoulder and elbow kept, the wrist turned to hold the gripper's angle, and the base
+    and roll left still, so the pad rises without tilting or swinging sideways.
+    """
+    s = np.array(lift, dtype=float)
+    s[0], s[4], s[5] = 0.0, 0.0, 0.0
+    s[3] = -(s[1] + s[2])
+    return s
 
 
 def hold_still(arm, n=3):
@@ -533,34 +552,21 @@ def corner_report(spots):
     print(f"from the arm, roughly: E0 to E2 {along:.1f} mm (window {WIN_L:g}), E0 to E6 {across:.1f} mm (window {WIN_W:g})")
 
 
-def lift_problem(lift, spots, top):
-    """What is wrong with a taught lift, in words, or None. Prints where the arm says pose 5 is."""
-    tilt, joint = lift_tilt(lift)
-    if tilt > TILT_DEG:
-        return (f"That turns the {joint} by {tilt:.0f} degrees: it is a tilt, not a lift. Every move up along it would tilt "
-                f"the pad and swing it sideways, and 'up' at the start of a press would not be up.")
-    if top is not None and spots and spots[0] is not None:
-        d = np.asarray(top) - np.asarray(spots[0])
-        rise, side = float(d[2]), float(np.hypot(d[0], d[1]))
-        print(f"the arm reports pose 5 {rise:.1f} mm above the E0 corner and {side:.1f} mm to the side")
-        if rise > 2.0 and side > 0.4 * rise:
-            return (f"That leans {np.degrees(np.arctan2(side, rise)):.0f} degrees off vertical, so the pad would slide "
-                    f"sideways as it rises. Lift straight up.")
+def lift_problem(lift):
+    """What is wrong with a taught lift, in words, or None. Only its shoulder and elbow matter, see straight_lift."""
+    if max(abs(np.degrees(lift[1])), abs(np.degrees(lift[2]))) < 1.0:
+        return ("That moves the shoulder and elbow by less than a degree, too little to tell which way is up. Lift the "
+                "arm about 8 mm, by the forearm.")
     return None
 
 
-def lift_height(spots, top):
-    """Pose 5's height above the E0 corner in mm, from the x, y, z the arm reports, or None if I can't measure it."""
-    why = ("the arm does not report x, y, z" if top is None else
-           "I have no position for the E0 corner to measure it against" if not spots or spots[0] is None else None)
-    if why is None:
-        rise = float(np.asarray(top)[2] - np.asarray(spots[0])[2])
-        if rise >= 2.0:
-            return round(rise, 1)
-        why = f"the arm reports it {rise:.1f} mm above the E0 corner, which is not a lift"
-    print(f"I can't measure pose 5's height: {why}. I take it as {LIFT_MM:g} mm; check asks for the gap and stores the "
-          f"real height.")
-    return None
+def straighten_words(lift):
+    """What straight_lift changes in a taught lift, in words."""
+    tilt, what = lift_tilt(lift)
+    d = np.degrees(np.asarray(lift, dtype=float)[:5])
+    return (f"The lift as taught turns the gripper's angle by {d[1] + d[2] + d[3]:+.1f} degrees, the base by {d[0]:+.1f} "
+            f"and the roll by {d[4]:+.1f}. I keep its shoulder and elbow, let the wrist hold the gripper's angle and leave "
+            f"the base and roll still, so the pad goes straight up without tilting or sliding.")
 
 
 def cmd_teach(a):
@@ -594,16 +600,16 @@ def cmd_teach(a):
             if not ask("Teach the four corners again?"):
                 break
     if a.corners_only:
-        lift, top = np.array(c["lift"]), None
+        lift = np.array(c["lift"])
         input("Lift the arm clear of the probe and hold it there. Press Enter and the motors lock again.")
     else:
         while True:
             input(f"Move the arm by hand to: {LIFTED}. Hold it still and press Enter.")
-            lifted, top = hold_still(arm)
+            lifted, _ = hold_still(arm)
             lift = lifted - corners[0]
             lift[5] = 0.0                                      # the gripper stays where it is
             print("lift per joint, degrees: " + "  ".join(f"{k} {np.degrees(x):+.1f}" for k, x in zip(arm.keys[:5], lift[:5])))
-            problem = lift_problem(lift, spots, top)
+            problem = lift_problem(lift)
             if problem is None:
                 break
             print(problem)
@@ -621,12 +627,12 @@ def cmd_teach(a):
         else:
             c.pop("touch_xyz", None)
     if not a.corners_only:
+        if lift_tilt(lift)[0] > 0.1:
+            print(straighten_words(lift))
+        lift = straight_lift(lift)
         c["lift"] = lift.tolist()
         c.pop("lift_mm", None)
-        h = lift_height(spots, top)
-        if h is not None:
-            c["lift_mm"] = h
-            print(f"pose 5 is {h:g} mm above the E0 corner, so --clear, --up and --step are real mm")
+        print(f"I take the lift as {LIFT_MM:g} mm until check measures it: give the gap at the first point of the next check")
     cfg_save(c)
     print(("saved the lifted pose to " if a.lift_only else "saved the four corners to " if a.corners_only
            else "saved 5 poses to ") + CFG)
@@ -1031,10 +1037,10 @@ def advise(g, clear, up, a, pts, answers):
                    + "Re-teach the corners with 'python collect.py teach --corners-only' (the lift stays), turning the arm "
                      "at the base to reach the corners across the window.")
     if g["tilt_deg"] > TILT_DEG:
-        new["next"] = "all" if new["next"] == "corners" else "lift"
-        out.append(f"Pose 5 turns the {g['tilt_joint']} by {g['tilt_deg']:.0f} degrees: that is a tilt, not a lift. Every "
-                   f"move up along it tilts the pad and swings it sideways, and 'up' at the start of a press is not up. "
-                   f"Re-teach pose 5 with 'python collect.py teach --lift-only', lifting by the forearm with the pad level.")
+        new["next"] = "corners" if new["next"] == "corners" else "straight"
+        out.append(f"The lift turns the {g['tilt_joint']} by {g['tilt_deg']:.0f} degrees as it rises, so the pad tilts and "
+                   f"slides on the probe as it lifts off, and every move up or down swings it. Straighten it with "
+                   f"'python collect.py adjust --straight': no re-teaching needed.")
     corners, resid = fit_surface(pts)
     if k != 1.0 and corners is None:
         out.append(f"The {answers['gap_mm']:g} mm gap at {pts[0]['name']} means pose 5 is about {g['lift_mm'] * k:.1f} mm "
@@ -1126,8 +1132,10 @@ def advise(g, clear, up, a, pts, answers):
     if any(p["dragged"] for p in pts) or answers.get("level") is False:
         how = (f"dragged on the way up over {names(lambda p: p['dragged'])}" if any(p["dragged"] for p in pts)
                else "tilts as it rises")
-        out.append(f"The pad {how}: the taught lift is not straight up. Re-teach pose 5 with 'python collect.py teach "
-                   f"--lift-only', lifting by the forearm with the pad level.")
+        out.append(f"The pad {how}: the lift is not straight up"
+                   + (". Straighten it with 'python collect.py adjust --straight'." if g["tilt_deg"] > 0.5 else
+                      ", although it keeps the gripper's angle: the shoulder and elbow move it at a slant. Re-teach pose 5 "
+                      "with 'python collect.py teach --lift-only', lifting straight up by the forearm."))
     if answers.get("approach_ok") is False:
         out.append(f"The first move still came in low. It hovered {k * g['hover']:.0f} mm above the waiting pose"
                    + (", less than HOVER_MM because a joint is near its limit. Re-teach pose 5 with more shoulder and "
@@ -1280,13 +1288,70 @@ def cmd_check(a):
                                                              if new["max_steps"] != a.max_steps else "")
             + (f" --pgain {gain}" if gain > 16 else ""))
     run = f"python collect.py {{}} --arm {a.arm} --dev {a.dev} --finger {a.finger}"
-    if new["next"] != "check":
+    if new["next"] == "straight":
+        print("Next: python collect.py adjust --straight, then " + run.format("check") + " " + opts)
+    elif new["next"] != "check":
         print("Next: " + teach + {"corners": " --corners-only", "lift": " --lift-only", "all": ""}[new["next"]]
               + ", then " + run.format("check") + " " + opts)
     elif not lines[0].startswith("Nothing"):
         print("Next: " + run.format("check") + " " + opts)
     else:
         print("Ready: " + run.format("press") + f" --stage {a.stage} --n 600 " + opts)
+
+
+KEPT = ("touch", "lift", "lift_mm", "touch_xyz", "touch_taught")
+
+
+def cmd_adjust(a):
+    """
+    Changes the taught poses without the arm, and keeps the previous ones so --undo puts them back.
+    --across MM moves E6 and E4 that much further from E0 and E2, and --along MM moves E2 and E4 that much further
+    from E0 and E6, each along the direction it was taught in. --straight straightens the lift (see straight_lift).
+    """
+    c = cfg_load()
+    need(c, "touch", "run 'python collect.py teach' first")
+    if a.undo:
+        if "before_adjust" not in c:
+            raise SystemExit("Nothing to undo: adjust has not changed these poses.")
+        for k in KEPT:
+            c.pop(k, None)
+        c.update(c.pop("before_adjust"))
+        cfg_save(c)
+        print(f"put back the poses from before the last adjust in {CFG}")
+        return
+    if not (a.across or a.along or a.straight):
+        raise SystemExit("Say what to change: --across MM, --along MM and/or --straight. --undo puts the last change back.")
+    before = {k: copy.deepcopy(c[k]) for k in KEPT if k in c}
+    t = np.array(c["touch"])
+    done = []
+    if a.across:
+        f = a.across / WIN_W
+        t[2], t[3] = t[2] + f * (t[2] - t[0]), t[3] + f * (t[3] - t[1])
+        done.append(f"E6 and E4 moved {a.across:g} mm {'further from' if a.across > 0 else 'nearer to'} E0 and E2")
+    if a.along:
+        f = a.along / WIN_L
+        t[1], t[3] = t[1] + f * (t[1] - t[0]), t[3] + f * (t[3] - t[2])
+        done.append(f"E2 and E4 moved {a.along:g} mm {'further from' if a.along > 0 else 'nearer to'} E0 and E6")
+    if a.across or a.along:
+        c["touch"] = t.tolist()
+        c.pop("touch_xyz", None)                           # the arm's positions were for the old corners
+    if a.straight:
+        lift = np.array(c["lift"])
+        if lift_problem(lift):
+            raise SystemExit(lift_problem(lift))
+        print(straighten_words(lift))
+        c["lift"] = straight_lift(lift).tolist()
+        c.pop("lift_mm", None)                             # a different lift, so its height is not known any more
+        done.append("the lift straightened; its height is unknown until the next check measures it from the gap")
+    c["before_adjust"] = before
+    cfg_save(c)
+    print(f"saved to {CFG}: " + "; ".join(done) + ". 'python collect.py adjust --undo' puts the previous poses back.")
+    span, wide = base_turn(c["touch"], None)
+    print(f"the corners turn the base by {span:.1f} degrees; the gripper's angle against E0: "
+          + ", ".join(f"{n} {x:+.1f}" for n, x in zip(CORNERS[1:], gripper_angles(c["touch"])[1:])) + " degrees")
+    if a.straight or "lift_mm" not in c:
+        print("Next: run check and give the gap between the pad and the probe tip at E0. The surface was well above the "
+              "corners last time, so start high, for example --clear 30, and save at the end.")
 
 
 def cmd_drift(a):
@@ -1390,7 +1455,7 @@ def cmd_grasp(a):
 def parser():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ["ports", "mass", "note", "scale", "hand", "drift", "arm", "teach", "check", "press", "grasp"]:
+    for name in ["ports", "mass", "note", "scale", "hand", "drift", "arm", "teach", "check", "adjust", "press", "grasp"]:
         p = sub.add_parser(name)
         p.add_argument("--arm", default="auto"); p.add_argument("--dev"); p.add_argument("--out")
         p.add_argument("--finger", default="F01"); p.add_argument("--stage", default="fresh")
@@ -1423,6 +1488,10 @@ def parser():
                                                 f"(default {UP_MM:g}, or what check --save stored)")
         p.add_argument("--auto", action="store_true", help="check: ask nothing, use the load cell only")
         p.add_argument("--lift-only", action="store_true", help="teach: keep the four corners, teach only the lifted pose again")
+        p.add_argument("--across", type=float, default=0.0, help="adjust: move E6 and E4 this many mm further from E0 and E2")
+        p.add_argument("--along", type=float, default=0.0, help="adjust: move E2 and E4 this many mm further from E0 and E6")
+        p.add_argument("--straight", action="store_true", help="adjust: straighten the lift so the gripper keeps its angle")
+        p.add_argument("--undo", action="store_true", help="adjust: put back the poses from before the last adjust")
         p.add_argument("--corners-only", action="store_true", help="teach: keep the lifted pose, teach only the four corners again")
         p.add_argument("--save", action="store_true",
                        help="check: store --clear, --up and the measured lift height in jelly_config.json as the defaults")
@@ -1430,7 +1499,8 @@ def parser():
 
 
 COMMANDS = {"ports": cmd_ports, "mass": cmd_mass, "note": cmd_note, "scale": cmd_scale, "hand": cmd_hand, "drift": cmd_drift,
-            "arm": cmd_arm, "teach": cmd_teach, "check": cmd_check, "press": cmd_press, "grasp": cmd_grasp}
+            "arm": cmd_arm, "teach": cmd_teach, "check": cmd_check, "adjust": cmd_adjust, "press": cmd_press,
+            "grasp": cmd_grasp}
 
 if __name__ == "__main__":
     a = parser().parse_args()
