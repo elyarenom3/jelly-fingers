@@ -69,6 +69,8 @@ MARGIN = 0.03                    # radians kept between a planned pose and a joi
 COARSE_MM = 1.0                  # check: how far below the surface something must be felt to count as touching there
 DESCENT_DT = 0.05                # check: seconds per press step on the slow way down to the surface
 SEARCH_MM = 10.0                 # check: how far below the taught touch it keeps searching
+REFINE_MM = 2.0                  # check: from the first touch on the way down it goes back up this far above it, and above
+                                 # where the encoders put the pad then, and comes down again in press steps
 FLAT_MM = 0.3                    # check: corners further than this from the surface get moved onto it when saving
 BUMP_MM = 0.7                    # check: a point further than this from the fitted surface means it is not flat
 LIFT_MAX_MM = 60.0               # check: a gap that makes one lift higher than this was mistyped or mismeasured
@@ -1092,38 +1094,65 @@ def height_of(c, t, q):
 def find_surface(arm, dev, c, a, t, clear, zero):
     """
     Comes down from the waiting pose over touch pose t in one slow, smooth move, a.step mm at a time without
-    stopping, reading the load cell after every step, and stops at the first touch. From there it presses on in
-    press steps to the force limit, as a press would, so it touches the probe once.
-    A reading above F_TOUCH counts as the touch only when the next one, taken without moving further, is above it
+    stopping, reading the load cell after every step, and stops at the first touch. Moving like that my servos fall
+    behind: at gain 48 on 11 Dec the encoders put the pad up to 2.9 mm above where it was told to be when the probe
+    first touched, so that height was below where a press meets the pad, and every press after that check began
+    touching. So from the first touch it goes back up REFINE_MM above it, and above where the encoders put the pad,
+    and comes down again in press steps, each a goto that lets the arm settle as a press step does. The first of
+    those that feels the probe gives the surface, and from there it presses on to the force limit, as a press would.
+    If the very first press step feels it, the surface may sit higher still, so it goes up further and comes down
+    again. Going back up is in whole steps, so an arm that keeps up gets the surface the smooth move found.
+    A reading above F_TOUCH counts as a touch only when the next one, taken without moving further, is above it
     too: a jolt or a burst of noise has passed by then, a touch presses as hard or harder.
-    Returns surface (mm above the taught touch where the arm was told to be, half a step above the step that first
-    felt it; None if nothing was felt down to SEARCH_MM below the taught touch), sag (how much lower than that the
-    encoders put the pad at that moment), forces (one per press step), why it stopped, stiff (newtons per mm
-    while pressing, None with fewer than two readings), and jolts (readings above F_TOUCH that did not last).
+    Returns surface (mm above the taught touch, half a step above the press step that first felt the probe; None if
+    nothing was felt down to SEARCH_MM below the taught touch), sag (how much lower than where it was told to be the
+    encoders put the pad at the first touch on the way down, negative when the arm was behind and above it), forces
+    (one per press step), why it stopped, stiff (newtons per mm while pressing, None with fewer than two readings),
+    and jolts (readings above F_TOUCH that did not last).
     """
-    def force():
-        return (float(dev.load_raw()) - zero) / c["hx_per_n"]
+    def touched():
+        """The second of two readings above F_TOUCH taken without moving in between, or None."""
+        f = (float(dev.load_raw()) - zero) / c["hx_per_n"]
+        if f <= F_TOUCH:
+            return None
+        again = (float(dev.load_raw()) - zero) / c["hx_per_n"]
+        if again > F_TOUCH:
+            return again
+        r["jolts"].append(f)
+        return None
 
     r = dict(surface=None, sag=None, forces=[], why="nothing felt", stiff=None, jolts=[])
     dt = DESCENT_DT
     spd = int(np.clip(np.abs(mm(c, a.step)).max() / arm.COUNT / dt * 1.3, 40, 1500))
-    hit, first = None, 0.0
+    hit = None
     for i in range(1, int(np.ceil((clear + SEARCH_MM) / a.step)) + 1):
         h = clear - i * a.step
         arm.send(t + mm(c, h), spd=spd, acc=30)
         time.sleep(dt)
-        f = force()
-        if f > F_TOUCH:
-            again = force()                                    # no new step meanwhile
-            if again > F_TOUCH:
-                hit, first = h, again
-                break
-            r["jolts"].append(f)
+        if touched() is not None:
+            hit = h
+            break
     if hit is None:
         return r
     r["sag"] = hit - height_of(c, t, arm.read())
-    r["surface"] = hit + 0.5 * a.step
-    r["forces"], r["why"] = step_down(arm, dev, c, a, t + mm(c, hit), zero)
+    rise = np.ceil((max(0.0, -r["sag"]) + REFINE_MM) / a.step - 1e-9) * a.step
+    top, first = hit, None
+    for _ in range(3):
+        top = min(top + rise, clear)
+        arm.goto(t + mm(c, top), seconds=0.5, fix=3)           # back up, off the probe
+        for h in top - a.step * np.arange(1, int(np.ceil((top + SEARCH_MM) / a.step - 1e-9)) + 1):
+            arm.goto(t + mm(c, h), seconds=0.15, fix=1)        # and down again as a press steps down
+            time.sleep(a.hold)
+            first = touched()
+            if first is not None:
+                break
+        if first is None or h < top - 1.5 * a.step or top >= clear:
+            break                                              # felt below the first press step, or not at all
+    if first is None:
+        r["why"] = "felt on the way down, not in press steps"
+        return r
+    r["surface"] = float(h) + 0.5 * a.step
+    r["forces"], r["why"] = step_down(arm, dev, c, a, t + mm(c, h), zero)
     f = np.array([first] + r["forces"])
     r["stiff"] = float(np.polyfit(np.arange(len(f)) * a.step, f, 1)[0]) if len(f) >= 2 else None
     return r
@@ -1348,10 +1377,10 @@ def cmd_check(a):
     """
     Rehearses the press motion on the real arm, point by point, and tells me what to change.
     The rig is set up exactly as for a press run: cartridge or dummy on the jaw, probe standing in the cradle.
-    At each point the pad waits, then comes down until the load cell feels the probe, which gives the height of
-    the surface there, and presses on to --fmax. I watch and answer a few questions. At the end it lists what to
-    change, offers to save the corrected corner heights and the measured lift height, and writes a summary to
-    notes.csv.
+    At each point the pad waits, comes down until the load cell feels the probe, then comes down again from just
+    above that in press steps, which gives the height of the surface there as a press meets it, and presses on to
+    --fmax. I watch and answer a few questions. At the end it lists what to change, offers to save the corrected
+    corner heights and the measured lift height, and writes a summary to notes.csv.
     """
     arm, dev, c = Arm(a.arm, skip=a.dev), Readout(a.dev), cfg_load()
     need(c, "hx_per_n", "run 'python collect.py scale' first")
@@ -1368,8 +1397,9 @@ def cmd_check(a):
           f"along the jaw: " + ("straight up" if g["slant_deg"] < 1.0 else f"{g['slant_deg']:.0f} degrees off vertical"))
     print(f"the corners turn the base by {g['base_span']:.1f} degrees; a {WIN_W:g} mm window needs about "
           f"{g['base_need']:.0f}")
-    print(f"waiting {clear:g} mm up, coming down slowly to the surface and pressing on from there in steps of "
-          f"{a.step:g} mm; the first move hovers {g['hover']:.0f} mm above the waiting pose"
+    print(f"waiting {clear:g} mm up, coming down slowly to the first touch, then again from just above it in press "
+          f"steps of {a.step:g} mm to find the surface and press on; the first move hovers {g['hover']:.0f} mm above "
+          f"the waiting pose"
           + (f"; servo gain {gain}" if gain > 16 else ""))
     rest = np.array([dev.load_raw() for _ in range(10)], dtype=float)
     zero = float(np.median(rest))
@@ -1418,7 +1448,8 @@ def cmd_check(a):
                 k = gap_scale(g, answers.get("gap_mm"), clear, p["surface"])
             print(f"{name}: {p['f_wait']:.2f} N at the waiting pose, surface "
                   + ("not found" if p["surface"] is None else words(k * p["surface"]))
-                  + (f" (the encoders put the pad {k * p['sag']:.1f} mm lower)" if p["sag"] and abs(k * p["sag"]) > 1 else "")
+                  + (f" (on the way down the arm was {abs(k * p['sag']):.1f} mm {'above' if p['sag'] < 0 else 'below'} "
+                     f"where it was told at the first touch)" if p["sag"] and abs(k * p["sag"]) > 1 else "")
                   + (f", {p['stiff'] / k:.2f} N/mm after contact" if p["stiff"] else "")
                   + f", stopped at {max(p['forces'], default=0.0):.2f} N after {len(p['forces'])} steps ({p['why']})")
             pts.append(p)

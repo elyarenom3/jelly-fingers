@@ -86,27 +86,31 @@ class FakeArm(collect.Arm):
     """
     The arm's own send and goto, with the serial port replaced. q is what the servos are told, bias included. With
     the motors on the arm sits sag below that, which the encoders see and goto corrects, and hidden further below,
-    which they don't see, as if the arm bent between its encoders and the pad. path is every pose it really
-    reached with the motors on, whether or not anything read the load cell there.
+    which they don't see, as if the arm bent between its encoders and the pad. On a run of sends, which never wait
+    for it, it trails up to lag behind along the lift, on the side it came from, as my arm did coming down in check
+    at gain 48, and the encoders see that; a goto waits for it to catch up. path is every pose it really reached
+    with the motors on, whether or not anything read the load cell there.
     """
 
-    def __init__(self, start=HOME, fk=None, sag=None, hidden=None):
+    def __init__(self, start=HOME, fk=None, sag=None, hidden=None, lag=None):
         self.q = np.array(start, dtype=float)                  # where the servos are told to be
         self.moves = []                                        # (kind, pose as planned, speed for a send or seconds for a goto)
         self.gains, self.closed, self.port, self.keys = [], False, "fake", list(self.KEYS)
         self.fk = fk                                           # pose -> x, y, z in mm; None for firmware without them
         self.sag = np.zeros(6) if sag is None else np.asarray(sag, dtype=float)
         self.hidden = np.zeros(6) if hidden is None else np.asarray(hidden, dtype=float)
+        self.lag = np.zeros(6) if lag is None else np.asarray(lag, dtype=float)
+        self.behind, self.settling = 0.0, False                # how far it trails, in lags up the lift; inside a goto
         self.limp_now = False
         self.target, self.bias = None, np.zeros(6)
         self.path = []
 
     def actual(self):
-        """Where the arm really is: where it was told, less the sag, which only shows with the motors on."""
-        return self.q.copy() if self.limp_now else self.q - self.sag - self.hidden
+        """Where the arm really is: where it was told, less the sag, which only shows with the motors on, and any trail."""
+        return self.q.copy() if self.limp_now else self.q - self.sag - self.hidden + self.behind * self.lag
 
     def read(self):
-        return self.q.copy() if self.limp_now else self.q - self.sag
+        return self.q.copy() if self.limp_now else self.q - self.sag + self.behind * self.lag
 
     def feedback(self):
         q = self.read()
@@ -119,7 +123,13 @@ class FakeArm(collect.Arm):
         pass
 
     def _drive(self, q, spd, acc):
-        self.q = np.clip(np.asarray(q, dtype=float), self.LO, self.HI)
+        new = np.clip(np.asarray(q, dtype=float), self.LO, self.HI)
+        if self.settling or not self.lag.any():
+            self.behind = 0.0
+        else:                                                  # told further down, it trails further above
+            down = -float(np.dot(new - self.q, self.lag) / np.dot(self.lag, self.lag))
+            self.behind = float(np.clip(self.behind + down, -1.0, 1.0))
+        self.q = new
         self.path.append(self.actual())
 
     def send(self, q, spd=0, acc=10):
@@ -128,7 +138,11 @@ class FakeArm(collect.Arm):
 
     def goto(self, q, seconds=1.0, fix=3, learn=False):
         self.moves.append(("goto", np.clip(np.asarray(q, dtype=float), self.LO, self.HI), seconds))
-        super().goto(q, seconds, fix, learn)
+        self.settling = True                                   # it waits until the arm has caught up
+        try:
+            super().goto(q, seconds, fix, learn)
+        finally:
+            self.settling = False
 
     def limp(self):
         self.limp_now = True
@@ -138,7 +152,7 @@ class FakeArm(collect.Arm):
         self.moves.append(("stiff", self.q.copy(), 0))
         self.target = self.q.copy()                            # where I let go of it
         self.q = np.clip(self.q + self.bias, self.LO, self.HI)
-        self.limp_now = False
+        self.limp_now, self.behind = False, 0.0
         self.path.append(self.actual())                        # it drops as soon as the motors take its weight
 
     def gain(self, p):
@@ -210,7 +224,8 @@ class Bench:
     """One stand-in arm and rig, and a way to run a collect command against them."""
 
     def __init__(self, c=None, truth=None, surface=lambda u, v: 0.0, stiffness=10.0, answers=None, start=HOME,
-                 interrupt_at=None, offset=0.0, scale=1.0, xyz=True, sag=0.0, hidden=0.0, stick=(0.0, 0.0), jolt=None):
+                 interrupt_at=None, offset=0.0, scale=1.0, xyz=True, sag=0.0, hidden=0.0, stick=(0.0, 0.0), jolt=None,
+                 lag=0.0):
         self.c = c or synthetic_config()
         self.truth = copy.deepcopy(truth or self.c)
         per_mm = np.array(self.truth["lift"]) / scale / collect.lift_mm(self.truth)   # one real mm up the lift
@@ -219,7 +234,7 @@ class Bench:
             u, v, h = where(self.truth, q)                     # the arm reaches out 28 mm from E0 to E2 on my carrier
             return REACH + u * collect.WIN_L, v * collect.WIN_W, 100.0 + h * scale
 
-        self.arm = FakeArm(start, fk if xyz else None, sag * per_mm, hidden * per_mm)
+        self.arm = FakeArm(start, fk if xyz else None, sag * per_mm, hidden * per_mm, lag * per_mm)
         self.rig = FakeRig(self.arm, self.truth, surface, stiffness, interrupt_at, offset, scale,
                            self.c.get("hx_per_n", 100000.0), stick, jolt)
         self.answers, self.asked, self.log, self.saved, self.notes, self.out = answers or {}, [], None, None, [], ""
@@ -706,14 +721,39 @@ class Check(unittest.TestCase):
         self.assertIn("With the arm lifted well clear the load cell still reads 0.30 N above its zero", out)
         self.assertIn("0.30 N once lifted clear", b.notes[0][2])
 
-    def test_touches_the_probe_once_per_point(self):
-        b = Bench(surface=lambda u, v: 6.5, stiffness=0.4, stick=(0.05, 1.2))
+    def test_touches_the_probe_on_the_smooth_way_down_and_again_in_press_steps(self):
+        b = Bench(surface=lambda u, v: 6.5, stiffness=0.4, stick=(0.05, 1.2))   # the pad sticks until 1.2 mm up
         out = b.run(*CHECK, "--auto", "--clear", "12", "--up", "1")
         touching = [f > collect.F_TOUCH for u, v, h, f in b.rig.trace]
-        self.assertEqual(sum(1 for was, now in zip([False] + touching, touching) if now and not was), 5)
+        self.assertEqual(sum(1 for was, now in zip([False] + touching, touching) if now and not was), 10)  # comes free
         self.assertIn("E0: 0.00 N at the waiting pose, surface 6.6 mm above the taught touch", out)
         downs = [m for m in b.arm.moves if m[0] == "send"]
         self.assertGreater(len(downs), 20)                     # the way down is one run of small sends, no stops
+
+    def test_an_arm_behind_on_the_way_down_is_not_taken_for_the_surface(self):
+        """
+        My check at 21:33 on 11 Dec at gain 48: coming down without stopping, the arm was 1.7 to 2.9 mm above where it
+        was told to be when the probe first touched at E0, E6 and E4, and check took where it was told for the
+        surface. It saved those corners that much too low, and every press of the dry run after it touched at its
+        first step.
+        """
+        b = Bench(lag=2.5, answers={"Save the corrected": "y"})   # taught on the surface, 2.5 mm behind on a smooth move
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("E0: 0.00 N at the waiting pose, surface 0.1 mm below the taught touch (on the way down the arm "
+                      "was 2.5 mm above where it was told at the first touch)", out)
+        self.assertIn("1. Nothing to change", out)
+        self.assertIsNone(b.saved)
+        b.arm.moves, b.rig.trace = [], []
+        b.run(*PRESS, "--clear", "12", "--up", "1")
+        for s in b.step_heights(real=True):                    # each press steps down from 1 mm above the surface
+            self.assertAlmostEqual(s[0], 1.0 - 0.24, delta=0.2)
+
+    def test_a_first_press_step_that_touches_goes_up_further(self):
+        b = Bench(lag=2.5)                                     # 2.5 mm behind on the way down, and the encoders miss it,
+        b.arm.read = lambda: b.arm.q - b.arm.sag               # so going back up 2 mm from them leaves the pad touching
+        out = b.run(*CHECK, "--auto", "--clear", "12", "--up", "1")
+        self.assertIn("E0: 0.00 N at the waiting pose, surface 0.1 mm below the taught touch,", out)
+        self.assertIn("1. Nothing to change", out)
 
     def test_a_sag_the_encoders_see_is_held_up(self):
         b = Bench(sag=25.0)                                    # taught at the surface, sags 25 mm with the motors on
@@ -753,7 +793,7 @@ class Check(unittest.TestCase):
         b = Bench(hidden=6.0, answers={"Save the corrected": "y"})             # taught at the surface, 6 mm lower when on
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
         self.assertIn("surface 5.9 mm above the taught touch,", out)
-        self.assertNotIn("encoders put the pad", out)
+        self.assertNotIn("on the way down the arm was", out)
         out = b.again(*CHECK, "--clear", "12", "--up", "1")
         self.assertIn("1. Nothing to change", out)
         b.arm.moves, b.rig.trace = [], []
@@ -1051,7 +1091,7 @@ class Retrain(unittest.TestCase):
         b.c, b.saved, b.arm.moves, b.rig.trace = b.saved, None, [], []
         out = b.run(*CHECK, "--clear", "40", "--up", "1")
         self.assertNotIn("Stopped", out)
-        self.assertNotIn("encoders put the pad", out)          # a sag they see is held up
+        self.assertNotIn("on the way down the arm was", out)   # a sag they see is held up
         for name in collect.CORNERS:                           # a drop they can't see puts the surface that far up
             m = re.search(name + r": 0.00 N at the waiting pose, surface (\d+\.\d) mm (above|below)", out)
             self.assertIsNotNone(m, name)
