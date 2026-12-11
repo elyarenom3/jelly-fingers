@@ -428,18 +428,20 @@ LIFTED = ("LIFTED: straight up from the E0 corner, skin about 8 mm (a pencil) cl
 CORNERS = ("E0", "E2", "E6", "E4")
 CARRIER = """\
 my carrier on the arm, seen from above, the arm's base at the bottom (gel face down):
-    E6 ●──────● E0    far end, away from the base
+    E6 ●──────● E0    jaw-tip end, away from the base
        │      │
        │      │ 28 mm
        │      │
-    E4 ●──────● E2    near end, toward the base
-        14 mm"""
-CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), at the far end, away from the arm's base; probe just touching the skin",
-                  f"corner nearest E2 (u=1 v=0), {WIN_L:g} mm from E0 toward the arm's base (pull the arm in); "
-                  f"just touching",
-                  f"corner nearest E6 (u=0 v=1), beside E0 at the far end, {WIN_W:g} mm sideways (turn the arm at the "
-                  f"base); just touching",
-                  "corner nearest E4 (u=1 v=1), beside E2 at the near end, diagonally opposite E0; just touching"]
+    E4 ●──────● E2    gripper end, toward the base
+        14 mm
+The probe stays put, so the arm moves the other way to bring a corner over it:
+it pulls in for E0 and E6 and reaches out for E2 and E4."""
+CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), at the jaw-tip end of the pad; probe just touching the skin",
+                  f"corner nearest E2 (u=1 v=0), at the gripper end, {WIN_L:g} mm along the jaw from E0 (reach the "
+                  f"arm out); just touching",
+                  f"corner nearest E6 (u=0 v=1), beside E0 at the jaw-tip end, {WIN_W:g} mm across (turn the arm at "
+                  f"the base); just touching",
+                  "corner nearest E4 (u=1 v=1), beside E2 at the gripper end, diagonally opposite E0; just touching"]
 
 
 def lift_tilt(lift):
@@ -473,7 +475,11 @@ def base_turn(corners, spots):
 
 
 def corner_problem(corners, spots):
-    """What is wrong with four taught corners, in words, or None."""
+    """
+    What is grossly wrong with four taught corners, in words, or None. The x, y, z the arm reports belong to a
+    point on the gripper, not to the pad, so a few degrees of tilt between corners shifts them by several mm:
+    only mistakes far beyond that count, such as a corner on top of another or two corners swapped.
+    """
     span, need = base_turn(corners, spots)
     msgs = []
     if span < 0.5 * need:
@@ -483,19 +489,18 @@ def corner_problem(corners, spots):
     if spots:
         s = np.asarray(spots, dtype=float)
         along, across = float(np.hypot(*(s[1] - s[0])[:2])), float(np.hypot(*(s[2] - s[0])[:2]))
-        if abs(along - WIN_L) > 0.3 * WIN_L or abs(across - WIN_W) > 0.3 * WIN_W:
+        if not 0.5 * WIN_L <= along <= 1.6 * WIN_L or not 0.5 * WIN_W <= across <= 1.6 * WIN_W:
             msgs.append(f"The arm puts E0 to E2 at {along:.1f} mm (window {WIN_L:g}) and E0 to E6 at {across:.1f} mm "
                         f"(window {WIN_W:g}): the corners do not span the window.")
         r = np.hypot(s[:, 0], s[:, 1])                         # distance from the base axis
-        inward = float((r[0] - r[1]) + (r[2] - r[3])) / 2      # how much nearer the base E2 and E4 are than E0 and E6
-        if inward < -0.5 * WIN_L:
-            msgs.append(f"E2 and E4 are {-inward:.0f} mm further from the arm's base than E0 and E6, but on my carriers "
-                        f"E0 and E6 are at the far end: the corners were taught the wrong way round. Start with E0 at "
-                        f"the far end.")
-        elif inward < 0.5 * WIN_L:
-            msgs.append(f"E2 and E4 should be about {WIN_L:g} mm nearer the arm's base than E0 and E6, but the arm puts "
-                        f"them {abs(inward):.0f} mm {'nearer' if inward >= 0 else 'further'}: pull the arm in from E0 to "
-                        f"E2 and from E6 to E4.")
+        out = float((r[1] - r[0]) + (r[3] - r[2])) / 2         # how much further out the arm is for E2 and E4
+        if out < -0.5 * WIN_L:
+            msgs.append(f"The arm reaches {-out:.0f} mm further out for E0 and E6 than for E2 and E4. On my carriers E0 "
+                        f"and E6 are at the jaw-tip end, so the arm reaches out to bring E2 and E4 over the probe: E0 "
+                        f"and E2, and E6 and E4, were swapped.")
+        elif out < 0.5 * WIN_L:
+            msgs.append(f"From E0 to E2 the arm should reach about {WIN_L:g} mm further out along the jaw, but it moves "
+                        f"{abs(out):.0f} mm {'out' if out >= 0 else 'in'}: E2 is {WIN_L:g} mm along the jaw from E0.")
     return " ".join(msgs) or None
 
 

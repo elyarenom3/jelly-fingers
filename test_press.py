@@ -150,8 +150,8 @@ class Bench:
         self.truth = copy.deepcopy(truth or self.c)
 
         def fk(q):                                             # what the firmware would report: radial, sideways, up
-            u, v, h = where(self.truth, q)                     # my carrier: E0 at the far end, E2 nearer the base
-            return REACH + (1 - u) * collect.WIN_L, v * collect.WIN_W, 100.0 + h * scale
+            u, v, h = where(self.truth, q)                     # the arm reaches out 28 mm from E0 to E2 on my carrier
+            return REACH + u * collect.WIN_L, v * collect.WIN_W, 100.0 + h * scale
 
         self.arm = FakeArm(start, fk if xyz else None)
         self.rig = FakeRig(self.arm, self.truth, surface, stiffness, interrupt_at, offset, scale,
@@ -259,15 +259,17 @@ class Geometry(unittest.TestCase):
         narrow = copy.deepcopy(self.c["touch"])
         narrow[2][0] = narrow[3][0] = narrow[0][0] + 0.003     # my teach: E6 and E4 turned 0.2 degrees, not 3
         self.assertIn("differ by only 0.2 degrees at the base", collect.corner_problem(narrow, None))
-        spots = [[REACH + 28, 0, 100], [REACH, 0, 100], [REACH + 28, 5, 100], [REACH, 5, 100]]
-        self.assertIn("E0 to E6 at 5.0 mm (window 14)", collect.corner_problem(self.c["touch"], spots))
-        right = [[REACH + 28, 0, 100], [REACH, 0, 100], [REACH + 28, 14, 100], [REACH, 14, 100]]
+        spots = [[REACH, 0, 100], [REACH + 4, 0, 100], [REACH, 14, 100], [REACH + 4, 14, 100]]
+        self.assertIn("E0 to E2 at 4.0 mm (window 28)", collect.corner_problem(self.c["touch"], spots))
+        right = [[REACH, 0, 100], [REACH + 28, 0, 100], [REACH, 14, 100], [REACH + 28, 14, 100]]
         self.assertIsNone(collect.corner_problem(self.c["touch"], right))
-        swapped = [right[1], right[0], right[3], right[2]]                          # E0 taught at the near end
-        self.assertIn("E2 and E4 are 28 mm further from the arm's base than E0 and E6",
+        mine = [[REACH, 0, 100], [REACH + 22.6, 0, 100], [REACH, 9.1, 100], [REACH + 22.6, 9.1, 100]]   # my teach, 11 Dec
+        self.assertIsNone(collect.corner_problem(self.c["touch"], mine))
+        swapped = [right[1], right[0], right[3], right[2]]                          # E0 taught where E2 is
+        self.assertIn("The arm reaches 28 mm further out for E0 and E6 than for E2 and E4",
                       collect.corner_problem(self.c["touch"], swapped))
         sideways = [[REACH, 0, 100], [REACH, 28, 100], [REACH + 14, 0, 100], [REACH + 14, 28, 100]]
-        self.assertIn("but the arm puts them 1 mm further", collect.corner_problem(self.c["touch"], sideways))
+        self.assertIn("but it moves 1 mm out", collect.corner_problem(self.c["touch"], sideways))
 
 
 class Motion(unittest.TestCase):
@@ -640,7 +642,12 @@ class Template(unittest.TestCase):
 
 class Teach(unittest.TestCase):
     def teach(self, b, poses, *flags, again="y"):
-        """Runs teach, moving the arm to poses[key] whenever a prompt names key. A list is used up in order."""
+        """
+        Runs teach, moving the arm to poses[key] whenever a prompt names key. A list is used up in order. It says
+        again to the first three offers to try again and no after that, so a wrong pose fails instead of looping.
+        """
+        tries = []
+
         def answer(prompt):
             b.asked.append(prompt)
             for key, q in poses.items():
@@ -649,7 +656,10 @@ class Teach(unittest.TestCase):
                     b.arm.q = np.array(q, dtype=float)
                     b.arm.q[5] = 2.0                           # the gripper reads whatever it was holding
                     return ""
-            return again if "again" in prompt else ""
+            if "again" in prompt:
+                tries.append(prompt)
+                return again if len(tries) <= 3 else "n"
+            return ""
 
         b.answer = answer
         return b.run("teach", "--arm", "fake", *flags)
@@ -672,8 +682,7 @@ class Teach(unittest.TestCase):
         self.assertIn("the arm reports pose 5 8.0 mm above the E0 corner and 0.0 mm to the side", out)
         self.assertIn("from the arm: E0 to E2 28.0 mm (window 28), E0 to E6 14.0 mm (window 14)", out)
         self.assertIn("the corners turn the base by 3.0 degrees", out)
-        self.assertIn("E6 ●──────● E0    far end", out)                       # my carrier, shown before the corners
-        self.assertLess(out.index("far end"), b.asked.index(next(p for p in b.asked if "nearest E0" in p)) + len(out))
+        self.assertIn("E6 ●──────● E0    jaw-tip end", out)                   # my carrier, shown before the corners
         self.assertIn("saved 5 poses", out)
 
     def test_a_lift_taught_28_mm_up_is_measured_as_28(self):
@@ -741,7 +750,7 @@ class Teach(unittest.TestCase):
 
     def test_lift_only_measures_against_the_stored_corner(self):
         c = synthetic_config()
-        c["touch_xyz"] = [[REACH + 28, 0, 100], [REACH, 0, 100], [REACH + 28, 14, 100], [REACH, 14, 100]]
+        c["touch_xyz"] = [[REACH, 0, 100], [REACH + 28, 0, 100], [REACH, 14, 100], [REACH + 28, 14, 100]]
         b = Bench(c=c, truth=self.truth)
         self.teach(b, self.poses, "--lift-only")
         self.assertEqual(b.saved["lift_mm"], 8.0)
@@ -760,7 +769,7 @@ class Teach(unittest.TestCase):
             self.poses[key] = [wrong, right]
         b = Bench(c=dict(hx_zero=0.0, hx_per_n=100000.0), truth=self.truth)
         out = self.teach(b, self.poses)
-        self.assertIn("further from the arm's base than E0 and E6", out)
+        self.assertIn("further out for E0 and E6 than for E2 and E4", out)
         np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])
 
     def test_both_only_flags_are_refused(self):
