@@ -6,6 +6,8 @@ pip install pyserial numpy
 Quick checks from a terminal:
   python jf_common.py --port /dev/ttyACM0 --watch      live view of the 8 strongest features
   python jf_common.py --port /dev/ttyACM0 --phantom    test with the 8-resistor ring instead of gel
+  python jf_common.py --port /dev/ttyACM0 --jitter 40 --label battery
+                                                       resting jitter over 40 back-to-back frames, nothing touching the pad
 """
 import argparse
 import csv
@@ -147,6 +149,8 @@ if __name__ == "__main__":
     ap.add_argument("--port", required=True)
     ap.add_argument("--watch", action="store_true")
     ap.add_argument("--phantom", action="store_true")
+    ap.add_argument("--jitter", type=int, default=0, help="take this many back-to-back resting frames and print the jitter")
+    ap.add_argument("--label", default="", help="jitter: a word for the conditions, for example battery or charger")
     a = ap.parse_args()
     dev = Readout(a.port)
     if a.phantom:
@@ -158,6 +162,21 @@ if __name__ == "__main__":
         want = np.array([0.75, 0.50, 0.25, 0.25, 0.50, 0.75])
         print("pair (0,4) pattern:", np.round(got, 3), " expected:", want)
         print("PASS" if np.allclose(got, want, atol=0.03) else "FAIL: check wiring and resistor values")
+    if a.jitter:
+        # I compare back-to-back frames, so slow drift of the gel mostly cancels and what is left is the jitter
+        n, navg = max(a.jitter, 3), ADC_FULL // 2 ** 14
+        print(f"taking {n} resting frames, keep hands and leads still ...")
+        t0 = time.time()
+        R = np.array([dev.frame()[1] for _ in range(n)])     # frames x 28 pairs x 8 readings
+        dt = (time.time() - t0) / n
+        D = np.diff(R, axis=0)
+        sig = np.sqrt((D ** 2).mean(0) / 2)                  # one-frame jitter of each reading, counts
+        pair = 100 * (D.mean(2) ** 2).mean() / (D ** 2).mean()   # part shared by the 8 readings of one drive pair
+        print(f"jitter{' (' + a.label + ')' if a.label else ''}: {n} frames, {dt:.2f} s each, NAVG {navg}")
+        print(f"  one-frame jitter of a typical reading: {np.median(sig):.1f} counts, {np.median(sig) / navg:.1f} per summed sample")
+        print(f"  quietest to noisiest tenth of readings: {np.percentile(sig, 10) / navg:.1f} to {np.percentile(sig, 90) / navg:.1f} per summed sample")
+        print(f"  typical gap between back-to-back frames: {np.median(np.abs(D)):.1f} counts")
+        print(f"  shared by the 8 readings of a drive pair: {pair:.0f}% of the jitter")
     if a.watch:
         _, raw0 = dev.frame()
         f0 = feature_vector(raw0)
