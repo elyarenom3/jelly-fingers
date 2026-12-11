@@ -16,11 +16,10 @@ Before the arm arrives (cartridge in the cradle on the load cell, stylus through
 
 With the arm (cartridge on the fixed jaw, probe standing in the cradle):
   python collect.py arm   --arm auto                        find the arm and print its joint angles
-  python collect.py teach --arm auto                        store 5 poses by moving the limp arm by hand
-  python collect.py teach --arm auto --lift-only            keep the four corners, teach only the lifted pose again
-  python collect.py teach --arm auto --corners-only         keep the lifted pose, teach only the four corners again
+  python collect.py teach --arm auto                        store the four corners by moving the limp arm by hand
   python collect.py check --arm auto --dev PORT             find the surface at each point, get told what to change, save it
   python collect.py adjust --across 2 --straight            fix the taught poses without the arm (--undo puts them back)
+  python collect.py adjust --mirror                         swap corners taught mirrored: E0 with E6, E2 with E4
   python collect.py press --arm auto --dev PORT --finger F01 --stage fresh --n 600 [--clear 12 --up 1]
   python collect.py grasp --arm auto --dev PORT --empty     store the angle where the anvil meets the bare pad
   python collect.py grasp --arm auto --dev PORT --mode touch|load|blind --tilt --object crisp --condition 4
@@ -51,22 +50,23 @@ CFG = "jelly_config.json"
 WIN_L, WIN_W = 28.0, 14.0        # membrane window in mm, same as jelly_finger.scad
 G = 9.80665
 G_OPEN = 1.60                    # gripper angle used while pressing: about 90 degrees open
-LIFT_MM = 8.0                    # pose 5 of teach is taken as this far above pose 1 (a pencil) until teach or check measures it
+LIFT_MM = 8.0                    # one lift raises the pad this far, straight up, by the arm's geometry
 CLEAR_MM = 12.0                  # press: the pad waits this far above the probe between presses, unless --clear says otherwise
 UP_MM = 1.0                      # press: each press starts this far above the taught touch, unless --up says otherwise
-STEP_MM = 0.24                   # press: each step down, mm, whatever height pose 5 was taught at
+STEP_MM = 0.24                   # press: each step down, mm
 HOVER_MM = 40.0                  # the first move of a run arrives this far above the waiting pose, if the joints allow it
 F_TOUCH = 0.02                   # newtons: anything above this counts as contact
 F_GUARD = 0.05                   # newtons: a rise this big while the pad should move through air stops the arm
-TILT_DEG = 3.0                   # a lifted pose that turns the wrist or roll by more than this is a tilt, not a lift
+TILT_DEG = 3.0                   # a lift that turns the gripper, roll or base by more than this is a tilt, not a lift
 MARGIN = 0.03                    # radians kept between a planned pose and a joint limit
 COARSE_MM = 1.0                  # check: how far below the surface something must be felt to count as touching there
 DESCENT_DT = 0.05                # check: seconds per press step on the slow way down to the surface
 SEARCH_MM = 10.0                 # check: how far below the taught touch it keeps searching
 FLAT_MM = 0.3                    # check: corners further than this from the surface get moved onto it when saving
 BUMP_MM = 0.7                    # check: a point further than this from the fitted surface means it is not flat
-LIFT_MAX_MM = 60.0               # check: a gap that puts pose 5 higher than this was mistyped or mismeasured
+LIFT_MAX_MM = 60.0               # check: a gap that makes one lift higher than this was mistyped or mismeasured
 PITCH_DEG = 8.0                  # teach: corners where the gripper points more differently than this get taught again
+SLANT_DEG = 5.0                  # check: a lift further than this from vertical slides the pad on the probe
 R_GUESS_MM = 270.0               # roughly how far the pad is from the base axis over the rig, when the arm gives no x, y
 GRID = [(i, j) for j in range(3) for i in range(4)]          # the 12 press points of the template
 
@@ -428,9 +428,8 @@ def cmd_arm(a):
     arm.close()
 
 
-LIFTED = ("LIFTED: straight up from the E0 corner, skin about 8 mm (a pencil) clear of the probe. Lift by the forearm, "
-          "not by turning the gripper, so the pad stays level and the wrist does not turn")
 CORNERS = ("E0", "E2", "E6", "E4")
+ACROSS = [2, 3, 0, 1]            # E0, E2, E6, E4, each swapped for the corner across the window from it
 CARRIER = """\
 my carrier on the arm, seen from above, the arm's base at the bottom (gel face down):
     E6 ●──────● E0    jaw-tip end, away from the base
@@ -439,14 +438,77 @@ my carrier on the arm, seen from above, the arm's base at the bottom (gel face d
        │      │
     E4 ●──────● E2    gripper end, toward the base
         14 mm
-The probe stays put, so the arm moves the other way to bring a corner over it:
-it pulls in for E0 and E6 and reaches out for E2 and E4."""
-CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), at the jaw-tip end of the pad; probe just touching the skin",
+Seen from below, on the gel side, left and right swap: E0 is then on the left.
+The probe stays put, so the arm moves the other way to bring a corner over it: it pulls in
+for E0 and E6, reaches out for E2 and E4, and turns clockwise (seen from above) for E6 and E4."""
+CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), at the jaw-tip end of the pad, on the right seen from above; probe just "
+                  "touching the skin",
                   f"corner nearest E2 (u=1 v=0), at the gripper end, {WIN_L:g} mm along the jaw from E0 (reach the "
                   f"arm out); just touching",
-                  f"corner nearest E6 (u=0 v=1), beside E0 at the jaw-tip end, {WIN_W:g} mm across (turn the arm at "
-                  f"the base); just touching",
-                  "corner nearest E4 (u=1 v=1), beside E2 at the gripper end, diagonally opposite E0; just touching"]
+                  f"corner nearest E6 (u=0 v=1), beside E0 at the jaw-tip end, {WIN_W:g} mm across (turn the arm "
+                  f"clockwise at the base, seen from above); just touching",
+                  "corner nearest E4 (u=1 v=1), beside E2 at the gripper end, diagonally opposite E0 (from E2, turn "
+                  "clockwise seen from above); just touching"]
+
+# The arm's own geometry in mm, as its firmware uses it to report x, y, z: it matches the x, y, z of eight of my
+# taught poses to a millionth of a mm. Shoulder, elbow and wrist turn about parallel axes, angles from straight up.
+UPPER = (236.82, 30.00)          # shoulder to elbow: along the upper arm, and the offset across it
+FORE = 144.49                    # elbow to wrist
+HAND = (171.67, 13.69)           # wrist to the gripper point the firmware reports: along the gripper, and across it
+
+
+def gripper_rz(q):
+    """How far the gripper point is from the base axis and above the shoulder axis, in mm, at pose q."""
+    s, e = q[1], q[2]
+    p = q[1] + q[2] + q[3]                                     # the gripper's angle
+    r = UPPER[0] * np.sin(s) + UPPER[1] * np.cos(s) + FORE * np.sin(s + e) + HAND[0] * np.sin(p) + HAND[1] * np.cos(p)
+    z = UPPER[0] * np.cos(s) - UPPER[1] * np.sin(s) + FORE * np.cos(s + e) + HAND[0] * np.cos(p) - HAND[1] * np.sin(p)
+    return np.array([r, z])
+
+
+def gripper_xyz(q):
+    """The x, y, z in mm that the arm's firmware reports for pose q."""
+    r, z = gripper_rz(q)
+    return np.array([r * np.cos(q[0]), r * np.sin(q[0]), z])
+
+
+def straight_up(q, height=LIFT_MM):
+    """
+    The joint move that raises the gripper, and the pad on it, height mm straight up from pose q. The shoulder and
+    elbow lift it, the wrist turns back what they turn so the gripper keeps its angle, the base and roll stay still.
+    The gripper moves without turning, so every point on it, the pad too, rises exactly height mm.
+    """
+    q = np.asarray(q, dtype=float)
+    goal = gripper_rz(q) + np.array([0.0, height])
+    d = np.zeros(6)
+    for _ in range(20):
+        s, se = q[1] + d[1], q[1] + d[1] + q[2] + d[2]
+        err = goal - gripper_rz(q + d)
+        if np.abs(err).max() < 1e-9:
+            break
+        upper_r = UPPER[0] * np.cos(s) - UPPER[1] * np.sin(s)    # how r and z change as the shoulder turns ...
+        upper_z = -UPPER[0] * np.sin(s) - UPPER[1] * np.cos(s)
+        jac = np.array([[upper_r + FORE * np.cos(se), FORE * np.cos(se)],   # ... and the elbow, the gripper's angle held
+                        [upper_z - FORE * np.sin(se), -FORE * np.sin(se)]])
+        ds, de = np.linalg.solve(jac, err)
+        d[1], d[2], d[3] = d[1] + ds, d[2] + de, d[3] - ds - de
+    return d
+
+
+def vertical_lift(corners):
+    """The lift for these corners: LIFT_MM straight up, worked out at the middle of the window."""
+    return straight_up(np.mean(np.asarray(corners, dtype=float), axis=0), LIFT_MM)
+
+
+def lift_motion(q, lift):
+    """
+    What one lift does to the gripper point at pose q, by the arm's geometry: mm up, mm out along the jaw (away
+    from the base), mm sideways (anticlockwise seen from above), and how far it turns the gripper, in degrees.
+    """
+    q, lift = np.asarray(q, dtype=float), np.asarray(lift, dtype=float)
+    (r0, z0), (r1, z1) = gripper_rz(q), gripper_rz(q + lift)
+    return dict(up=float(z1 - z0), out=float(r1 - r0), side=float(0.5 * (r0 + r1) * lift[0]),
+                turn=float(np.degrees(lift[1] + lift[2] + lift[3])))
 
 
 def lift_tilt(lift):
@@ -461,15 +523,11 @@ def lift_tilt(lift):
     return abs(float(turns[name])), name
 
 
-def straight_lift(lift):
-    """
-    The taught lift with its shoulder and elbow kept, the wrist turned to hold the gripper's angle, and the base
-    and roll left still, so the pad rises without tilting or swinging sideways.
-    """
-    s = np.array(lift, dtype=float)
-    s[0], s[4], s[5] = 0.0, 0.0, 0.0
-    s[3] = -(s[1] + s[2])
-    return s
+def lift_words(q, lift):
+    """What a lift does at pose q, in words."""
+    m = lift_motion(q, lift)
+    return (f"{m['up']:.1f} mm up, {abs(m['out']):.1f} mm {'out along the jaw' if m['out'] >= 0 else 'in toward the base'}"
+            f" and {abs(m['side']):.1f} mm sideways, turning the gripper {m['turn']:+.1f} degrees")
 
 
 def hold_still(arm, n=3):
@@ -524,6 +582,14 @@ def corner_problem(corners, spots):
         msgs.append(f"The four corners differ by only {span:.1f} degrees at the base. The window is {WIN_W:g} mm wide, which "
                     f"at this reach takes about {need:.0f} degrees, so the corners across the window sit almost on top of "
                     f"the near ones and presses there land on the wrong side. Turn the whole arm at the base to reach them.")
+    b = np.asarray(corners, dtype=float)[:, 0]
+    turn = float(np.degrees((b[2] - b[0]) + (b[3] - b[1])) / 2)   # the base turn from E0 and E2 to E6 and E4
+    if turn > 0.25 * need:
+        msgs.append(f"E6 and E4 are on the wrong side of E0 and E2: the arm turned {turn:.1f} degrees anticlockwise (seen "
+                    f"from above) to reach them, but on my carriers it turns clockwise, as in my 11 Dec teach that check "
+                    f"confirmed. Most likely the pad was read from the gel side, where left and right swap, so each corner "
+                    f"went where the one across from it should be: E0 where E6 is, E2 where E4 is. Teach them again "
+                    f"looking from above, or keep them and swap them with 'python collect.py adjust --mirror'.")
     if spots:
         s = np.asarray(spots, dtype=float)
         along, across = float(np.hypot(*(s[1] - s[0])[:2])), float(np.hypot(*(s[2] - s[0])[:2]))
@@ -553,101 +619,57 @@ def corner_report(spots):
     print(f"from the arm, roughly: E0 to E2 {along:.1f} mm (window {WIN_L:g}), E0 to E6 {across:.1f} mm (window {WIN_W:g})")
 
 
-def lift_problem(lift):
-    """What is wrong with a taught lift, in words, or None. Only its shoulder and elbow matter, see straight_lift."""
-    if max(abs(np.degrees(lift[1])), abs(np.degrees(lift[2]))) < 1.0:
-        return ("That moves the shoulder and elbow by less than a degree, too little to tell which way is up. Lift the "
-                "arm about 8 mm, by the forearm.")
-    return None
-
-
-def straighten_words(lift):
-    """What straight_lift changes in a taught lift, in words."""
-    tilt, what = lift_tilt(lift)
-    d = np.degrees(np.asarray(lift, dtype=float)[:5])
-    return (f"The lift as taught turns the gripper's angle by {d[1] + d[2] + d[3]:+.1f} degrees, the base by {d[0]:+.1f} "
-            f"and the roll by {d[4]:+.1f}. I keep its shoulder and elbow, let the wrist hold the gripper's angle and leave "
-            f"the base and roll still, so the pad goes straight up without tilting or sliding.")
-
-
 def cmd_teach(a):
+    """
+    Stores the four corners of the window, taught by moving the limp arm by hand. The lift is not taught: it comes
+    from the arm's own geometry, LIFT_MM straight up with the gripper keeping its angle.
+    """
     arm, c = Arm(a.arm), cfg_load()
-    if a.lift_only and a.corners_only:
-        raise SystemExit("--lift-only and --corners-only together would teach nothing")
-    if a.lift_only:
-        need(c, "touch", "run teach without --lift-only first")
-    if a.corners_only:
-        need(c, "lift", "run teach without --corners-only first")
     print("The arm may drive itself to its start pose before the motors let go. Keep hands and the rig clear,")
     print("then catch the forearm as soon as it stops.")
     input("Press Enter to switch the motors off.")
     arm.limp()
-    if a.lift_only:
-        corners, spots = [np.array(t) for t in c["touch"]], c.get("touch_xyz")
-    else:
-        print(CARRIER)
-        while True:
-            corners, spots = [], []
-            for nm in CORNER_PROMPTS:
-                input(f"Move the arm by hand to: {nm}. Hold it still and press Enter.")
-                q, xyz = hold_still(arm)
-                corners.append(q)
-                spots.append(xyz)
-            spots = None if any(s is None for s in spots) else spots
-            problem = corner_problem(corners, spots)
-            if problem is None:
-                break
-            print(problem)
-            if not ask("Teach the four corners again?"):
-                break
-    if a.corners_only:
-        lift = np.array(c["lift"])
-        input("Lift the arm clear of the probe and hold it there. Press Enter and the motors lock again.")
-    else:
-        while True:
-            input(f"Move the arm by hand to: {LIFTED}. Hold it still and press Enter.")
-            lifted, _ = hold_still(arm)
-            lift = lifted - corners[0]
-            lift[5] = 0.0                                      # the gripper stays where it is
-            print("lift per joint, degrees: " + "  ".join(f"{k} {np.degrees(x):+.1f}" for k, x in zip(arm.keys[:5], lift[:5])))
-            problem = lift_problem(lift)
-            if problem is None:
-                break
-            print(problem)
-            if not ask("Try the lifted pose again?"):
-                break
-        input("Keep holding the arm in the lifted pose. Press Enter and the motors lock again.")
+    print(CARRIER)
+    while True:
+        corners, spots = [], []
+        for nm in CORNER_PROMPTS:
+            input(f"Move the arm by hand to: {nm}. Hold it still and press Enter.")
+            q, xyz = hold_still(arm)
+            corners.append(q)
+            spots.append(xyz)
+        spots = None if any(s is None for s in spots) else spots
+        problem = corner_problem(corners, spots)
+        if problem is None:
+            break
+        print(problem)
+        if not ask("Teach the four corners again?"):
+            break
+    input("Lift the arm clear of the probe and hold it there. Press Enter and the motors lock again.")
     arm.stiff()
     p = np.array(corners)
     p[:, 5] = G_OPEN                                           # the gripper stays wide open in every press pose
-    c["touch"], c["keys"] = p.tolist(), arm.keys
-    if not a.lift_only:
-        c.pop("touch_taught", None)
-        if spots:
-            c["touch_xyz"] = np.asarray(spots, dtype=float).tolist()
-        else:
-            c.pop("touch_xyz", None)
-    if not a.corners_only:
-        if lift_tilt(lift)[0] > 0.1:
-            print(straighten_words(lift))
-        lift = straight_lift(lift)
-        c["lift"] = lift.tolist()
-        c.pop("lift_mm", None)
-        print(f"I take the lift as {LIFT_MM:g} mm until check measures it: give the gap at the first point of the next check")
+    lift = vertical_lift(p)
+    c["touch"], c["keys"], c["lift"], c["lift_mm"] = p.tolist(), arm.keys, lift.tolist(), LIFT_MM
+    for k in ("touch_taught", "contact", "before_adjust"):     # all about corners taught before these
+        c.pop(k, None)
+    if spots:
+        c["touch_xyz"] = np.asarray(spots, dtype=float).tolist()
+    else:
+        c.pop("touch_xyz", None)
     cfg_save(c)
-    print(("saved the lifted pose to " if a.lift_only else "saved the four corners to " if a.corners_only
-           else "saved 5 poses to ") + CFG)
+    print("saved the four corners to " + CFG)
+    print(f"the lift goes {LIFT_MM:g} mm straight up, from the arm's geometry: "
+          + "  ".join(f"{k} {np.degrees(x):+.2f}" for k, x in zip(arm.keys[1:4], lift[1:4])) + " degrees")
     along = np.abs(p[1] - p[0])[:5].max()
     across = np.abs(p[2] - p[0])[:5].max()
-    up = np.abs(lift[:5]).max()
-    print(f"largest joint change: E0 to E2 corner {along:.3f} rad, E0 to E6 corner {across:.3f} rad, touch to lift {up:.3f} rad")
-    if min(along, across, up) < 0.005:
+    print(f"largest joint change: E0 to E2 corner {along:.3f} rad, E0 to E6 corner {across:.3f} rad")
+    if min(along, across) < 0.005:
         print("WARNING: one of these is close to zero. Two poses are the same. Run teach again and move the arm between prompts.")
     span, wide = base_turn(p, spots)
     print(f"the corners turn the base by {span:.1f} degrees; a {WIN_W:g} mm window needs about {wide:.0f}")
     print("the gripper's angle against E0: " + ", ".join(f"{n} {x:+.1f}" for n, x in zip(CORNERS[1:], gripper_angles(p)[1:]))
           + f" degrees (the same everywhere is best; up to {PITCH_DEG:g} apart is fine)")
-    if spots and not a.lift_only:
+    if spots:
         corner_report(spots)
     arm.close()
 
@@ -658,12 +680,12 @@ def touch_pose(c, u, v):
 
 
 def lift_mm(c):
-    """How far pose 5 of teach is above pose 1, in mm: measured by teach or check and saved as lift_mm, else LIFT_MM."""
+    """How far one lift raises the pad, in mm: LIFT_MM by the arm's geometry, as teach saves it, or what check measured."""
     return float(c.get("lift_mm", LIFT_MM))
 
 
 def mm(c, x):
-    """The joint move for x mm along the taught lift."""
+    """The joint move for x mm along the lift."""
     return np.array(c["lift"]) * (x / lift_mm(c))
 
 
@@ -914,8 +936,13 @@ def geometry(c, arm, step_mm, clear):
     wait0 = touch_pose(c, 0, 0) + mm(c, clear)
     tilt, joint = lift_tilt(lift)
     span, wide = base_turn(corners, c.get("touch_xyz"))
+    m = lift_motion(corners.mean(axis=0), lift)                # in the middle of the window
+    slide = float(np.hypot(m["out"], m["side"]))
+    slant = float(np.degrees(np.arctan2(slide, m["up"])))
+    geometric = "lift_mm" in c and tilt < 0.5 and slant < 1.0 and abs(m["up"] - L) < 0.05 * L   # teach's, or adjust's
     return dict(lift_mm=L, measured="lift_mm" in c, busiest=arm.KEYS[j], per_count=per_count, step_mm=step_mm,
                 tol_mm=2.5 * per_count, tilt_deg=tilt, tilt_joint=joint, base_span=span, base_need=wide,
+                rise=m["up"], slide=slide, slant_deg=slant, geometric=geometric,
                 max_clear=min(room_mm(arm, t, c) for t in corners), hover=min(HOVER_MM, room_mm(arm, wait0, c)))
 
 
@@ -991,11 +1018,16 @@ def raw_scale(gap, clear, surface0):
 
 def scale_from_gap(gap, clear, surface0, lift):
     """
-    raw_scale, or 1.0 when it is within 15% of the plan, or when it would put pose 5 (planned lift mm up) at a height
-    no one teaches, which means the gap was mistyped or measured to the wrong thing.
+    raw_scale, or 1.0 when it is within 15% of the plan, or when it would make one lift (planned lift mm) a height
+    no arm lifts, which means the gap was mistyped or measured to the wrong thing.
     """
     k = raw_scale(gap, clear, surface0)
     return k if k is not None and abs(k - 1.0) > 0.15 and 2.0 <= lift * k <= LIFT_MAX_MM else 1.0
+
+
+def gap_scale(g, gap, clear, surface0):
+    """scale_from_gap, except for a lift worked out from the arm's geometry, which the gap does not overrule."""
+    return 1.0 if g.get("geometric") else scale_from_gap(gap, clear, surface0, g["lift_mm"])
 
 
 def words(x):
@@ -1011,12 +1043,12 @@ def advise(g, clear, up, a, pts, answers):
     forces, why, clear_at_wait, landed (None, or where the probe met the pad instead), cradle (None, "across",
     "down" or "press"), dragged. answers may hold approach_ok, level, gap_mm.
     Returns (lines, new). new holds clear, up and max_steps for the next run; next, which is "check", or what to
-    teach again ("corners", "lift" or "all"); and lift_mm (real mm of pose 5) and corners (planned mm to move each
-    corner up along the lift) when saving should change them.
+    teach again ("corners"), or "straight" for adjust --straight; and lift_mm (real mm of one lift) and corners
+    (planned mm to move each corner up along the lift) when saving should change them.
     """
     out, info = [], []
     new = dict(clear=clear, up=up, max_steps=a.max_steps, next="check")
-    k = scale_from_gap(answers.get("gap_mm"), clear, pts[0]["surface"] if pts else None, g["lift_mm"])
+    k = gap_scale(g, answers.get("gap_mm"), clear, pts[0]["surface"] if pts else None)
     raw = raw_scale(answers.get("gap_mm"), clear, pts[0]["surface"] if pts else None)
 
     def names(sel):
@@ -1031,32 +1063,43 @@ def advise(g, clear, up, a, pts, answers):
                    + (f"The four taught corners differ by only {g['base_span']:.1f} degrees at the base, but the window is "
                       f"{WIN_W:g} mm wide, about {g['base_need']:.0f} degrees at this reach: the corners across the window "
                       f"sit almost on top of the near ones. " if narrow else "")
-                   + "Re-teach the corners with 'python collect.py teach --corners-only' (the lift stays), turning the arm "
-                     "at the base to reach the corners across the window.")
+                   + "Re-teach the corners with 'python collect.py teach', turning the arm clockwise at the base (seen "
+                     "from above) to reach E6 and E4 across the window.")
     if g["tilt_deg"] > TILT_DEG:
         new["next"] = "corners" if new["next"] == "corners" else "straight"
         out.append(f"The lift turns the {g['tilt_joint']} by {g['tilt_deg']:.0f} degrees as it rises, so the pad tilts and "
                    f"slides on the probe as it lifts off, and every move up or down swings it. Straighten it with "
                    f"'python collect.py adjust --straight': no re-teaching needed.")
+    elif g["slant_deg"] > SLANT_DEG:
+        new["next"] = "corners" if new["next"] == "corners" else "straight"
+        out.append(f"The lift is {g['slant_deg']:.0f} degrees off vertical: by the arm's geometry it moves the pad "
+                   f"{g['slide']:.1f} mm sideways or along the jaw for every {g['rise']:.1f} mm up, so the pad slides on the "
+                   f"probe while it presses and as it lifts off. Straighten it with 'python collect.py adjust --straight': "
+                   f"no re-teaching needed.")
     corners, resid = fit_surface(pts)
     if k != 1.0 and corners is None:
-        out.append(f"The {answers['gap_mm']:g} mm gap at {pts[0]['name']} means pose 5 is about {g['lift_mm'] * k:.1f} mm "
-                   f"up, not {g['lift_mm']:g}, but with the surface found at fewer than three points I can't move the "
+        out.append(f"The {answers['gap_mm']:g} mm gap at {pts[0]['name']} means one lift is about {g['lift_mm'] * k:.1f} mm, "
+                   f"not {g['lift_mm']:g}, but with the surface found at fewer than three points I can't move the "
                    f"corners onto it, and I won't save the lift height on its own: the waiting height could then sit "
                    f"below the surface. Run check again.")
     elif k != 1.0:
         new["lift_mm"] = round(g["lift_mm"] * k, 1)
-        out.append(f"The {answers['gap_mm']:g} mm gap at {pts[0]['name']} means pose 5 is about {new['lift_mm']:g} mm up, "
+        out.append(f"The {answers['gap_mm']:g} mm gap at {pts[0]['name']} means one lift is about {new['lift_mm']:g} mm, "
                    f"not {g['lift_mm']:g}: every planned mm in this run was {k:.1f} real mm, so the pad waited "
                    f"{k * clear:.0f} mm up and stepped {k * a.step:.2f} mm at a time. The heights here are real mm. Saving "
                    f"stores {new['lift_mm']:g} mm together with the corner heights, and from then on --clear, --up and "
                    f"--step are real mm.")
+    elif raw is not None and g.get("geometric") and abs(raw - 1.0) > 0.15:
+        info.append(f"The {answers['gap_mm']:g} mm gap at {pts[0]['name']} would make one lift {g['lift_mm'] * raw:.1f} mm, "
+                    f"but the arm's geometry makes it {g['lift_mm']:g} mm straight up, so I go by the geometry. The gap is "
+                    f"from the pad to the probe tip; if that is what I measured, look for something loose.")
     elif raw is not None and not 2.0 <= g["lift_mm"] * raw <= LIFT_MAX_MM:
-        out.append(f"The {answers['gap_mm']:g} mm gap at {pts[0]['name']} would put pose 5 {g['lift_mm'] * raw:.0f} mm up, "
+        out.append(f"The {answers['gap_mm']:g} mm gap at {pts[0]['name']} would make one lift {g['lift_mm'] * raw:.0f} mm, "
                    f"which can't be right, so I ignored it. Measure from the pad to the probe tip at the next check.")
     elif not g["measured"] and not answers.get("gap_mm"):
-        info.append(f"Pose 5's height is not measured, so these heights take it as {g['lift_mm']:g} mm. Give the gap at "
-                    f"the first point next time, and save.")
+        info.append(f"This lift's height is not known, so these heights take it as {g['lift_mm']:g} mm. Give the gap at "
+                    f"the first point next time and save, or run 'python collect.py adjust --straight' for a lift worked "
+                    f"out from the arm's geometry.")
 
     def touching(p):                                           # the pad itself rests on something at the waiting pose
         return p["f_wait"] > F_TOUCH and p["surface"] is not None and p["surface"] > clear - 2 * COARSE_MM
@@ -1081,8 +1124,8 @@ def advise(g, clear, up, a, pts, answers):
         else:
             new["clear"] = float(round(min(max(clear, worst) + 4.0, k * g["max_clear"])))
             out.append(f"Something touches at the waiting height or on the way across over {where}: raise --clear from "
-                       f"{clear:g} to {new['clear']:g} mm. If the pad hangs at an angle there, re-teach pose 5 with "
-                       f"'teach --lift-only', lifting straight up with the pad level.")
+                       f"{clear:g} to {new['clear']:g} mm. If the pad hangs at an angle there, straighten the lift "
+                       f"with 'python collect.py adjust --straight'.")
     if corners is not None:
         real = [k * h for h in corners]
         if max(abs(x) for x in real) > FLAT_MM:
@@ -1129,14 +1172,16 @@ def advise(g, clear, up, a, pts, answers):
     if any(p["dragged"] for p in pts) or answers.get("level") is False:
         how = (f"dragged on the way up over {names(lambda p: p['dragged'])}" if any(p["dragged"] for p in pts)
                else "tilts as it rises")
-        out.append(f"The pad {how}: the lift is not straight up"
-                   + (". Straighten it with 'python collect.py adjust --straight'." if g["tilt_deg"] > 0.5 else
-                      ", although it keeps the gripper's angle: the shoulder and elbow move it at a slant. Re-teach pose 5 "
-                      "with 'python collect.py teach --lift-only', lifting straight up by the forearm."))
+        if g["tilt_deg"] > 0.5 or g["slant_deg"] > 2.0:
+            out.append(f"The pad {how}: the lift is not straight up. Straighten it with 'python collect.py adjust --straight'.")
+        else:
+            out.append(f"The pad {how}, although the lift goes straight up by the arm's geometry. Watch what moves as it "
+                       f"lifts off: the gel sticking to the probe tip and pulling it over, the probe rocking in the "
+                       f"cradle, or the arm swaying as it starts to rise.")
     if answers.get("approach_ok") is False:
         out.append(f"The first move still came in low. It hovered {k * g['hover']:.0f} mm above the waiting pose"
-                   + (", less than HOVER_MM because a joint is near its limit. Re-teach pose 5 with more shoulder and "
-                      "less wrist so the joints have room." if g["hover"] < HOVER_MM - 0.5
+                   + (", less than HOVER_MM because a joint is near its limit. Raise --clear instead."
+                      if g["hover"] < HOVER_MM - 0.5
                       else ". Raise HOVER_MM in collect.py, or raise --clear."))
     st = [p["stiff"] / k for p in pts if p["stiff"]]
     if st and np.median(st) > 0.05:
@@ -1175,9 +1220,11 @@ def cmd_check(a):
     g = geometry(c, arm, a.step, clear)
     g["gain"] = gain
     lift = np.array(c["lift"])
-    print("taught lift per joint, degrees: " + "  ".join(f"{k} {np.degrees(x):+.1f}" for k, x in zip(arm.KEYS[:5], lift[:5])))
+    print("lift per joint, degrees: " + "  ".join(f"{k} {np.degrees(x):+.1f}" for k, x in zip(arm.KEYS[:5], lift[:5])))
     print(f"I take that lift as {g['lift_mm']:g} mm" + ("" if g["measured"] else " (not measured: give the gap when asked)")
           + f". One encoder count of the {g['busiest']} joint is {g['per_count']:.2f} mm of it.")
+    print(f"by the arm's geometry one lift moves the gripper {g['rise']:.1f} mm up and {g['slide']:.1f} mm sideways or "
+          f"along the jaw: " + ("straight up" if g["slant_deg"] < 1.0 else f"{g['slant_deg']:.0f} degrees off vertical"))
     print(f"the corners turn the base by {g['base_span']:.1f} degrees; a {WIN_W:g} mm window needs about "
           f"{g['base_need']:.0f}")
     print(f"waiting {clear:g} mm up, coming down slowly to the surface and pressing on from there in steps of "
@@ -1222,7 +1269,7 @@ def cmd_check(a):
                 if n == 0:
                     answers["level"] = ask(f"{name}: did the pad stay level on the way up?")
             if n == 0:
-                k = scale_from_gap(answers.get("gap_mm"), clear, p["surface"], g["lift_mm"])
+                k = gap_scale(g, answers.get("gap_mm"), clear, p["surface"])
             print(f"{name}: {p['f_wait']:.2f} N at the waiting pose, surface "
                   + ("not found" if p["surface"] is None else words(k * p["surface"]))
                   + (f" (the encoders put the pad {k * p['sag']:.1f} mm lower)" if p["sag"] and abs(k * p["sag"]) > 1 else "")
@@ -1273,7 +1320,7 @@ def cmd_check(a):
                                 heights=[0.0] * 4 if "corners" in new else heights)
         cfg_save(c)
         print(f"saved to {CFG}: " + ", ".join(saved))
-    elif fit_surface(pts)[0] is not None:
+    elif fit_surface(pts)[0] is not None and not g["geometric"]:
         print("where the probe met the pad, should I straighten the lift: python collect.py adjust --straight --contact "
               + ",".join(f"{h:.2f}" for h in fit_surface(pts)[0]))
     surf = " ".join(f"{p['name']} " + (f"{k * p['surface']:+.1f}" if p["surface"] is not None else "none") for p in pts)
@@ -1295,8 +1342,7 @@ def cmd_check(a):
     if new["next"] == "straight":
         print("Next: python collect.py adjust --straight, then " + run.format("check") + " " + opts)
     elif new["next"] != "check":
-        print("Next: " + teach + {"corners": " --corners-only", "lift": " --lift-only", "all": ""}[new["next"]]
-              + ", then " + run.format("check") + " " + opts)
+        print("Next: " + teach + ", then " + run.format("check") + " " + opts)
     elif not lines[0].startswith("Nothing"):
         print("Next: " + run.format("check") + " " + opts)
     else:
@@ -1328,7 +1374,9 @@ def cmd_adjust(a):
     """
     Changes the taught poses without the arm, and keeps the previous ones so --undo puts them back.
     --across MM moves E6 and E4 that much further from E0 and E2, and --along MM moves E2 and E4 that much further
-    from E0 and E6, each along the direction it was taught in. --straight straightens the lift (see straight_lift).
+    from E0 and E6, each along the direction it was taught in. --straight moves the corners up to where the probe
+    meets the pad and replaces the lift with one that goes straight up, from the arm's geometry. --mirror swaps
+    each corner with the one across the window, for corners taught with the pad read mirrored.
     """
     c = cfg_load()
     need(c, "touch", "run 'python collect.py teach' first")
@@ -1341,8 +1389,12 @@ def cmd_adjust(a):
         cfg_save(c)
         print(f"put back the poses from before the last adjust in {CFG}")
         return
-    if not (a.across or a.along or a.straight):
-        raise SystemExit("Say what to change: --across MM, --along MM and/or --straight. --undo puts the last change back.")
+    if not (a.across or a.along or a.straight or a.mirror):
+        raise SystemExit("Say what to change: --across MM, --along MM, --straight and/or --mirror. --undo puts the last "
+                         "change back.")
+    if a.mirror and (a.across or a.along):
+        raise SystemExit("--mirror swaps the corners' names, so --across and --along would move different corners "
+                         "before and after it. Run them one at a time.")
     before = {k: copy.deepcopy(c[k]) for k in KEPT if k in c}
     t = np.array(c["touch"])
     done = []
@@ -1358,27 +1410,36 @@ def cmd_adjust(a):
         c["touch"] = t.tolist()
         c.pop("touch_xyz", None)                           # the arm's positions were for the old corners
     if a.straight:
-        lift = np.array(c["lift"])
-        if lift_problem(lift):
-            raise SystemExit(lift_problem(lift))
-        heights = contact_heights(a, c)
+        heights = contact_heights(a, c)                    # in the corners' order before any --mirror
         t = np.array(c["touch"]) + np.array([mm(c, h) for h in heights])   # onto where the probe meets the pad
+        was = lift_words(t.mean(axis=0), c["lift"])
         c["touch"] = t.tolist()
-        print(straighten_words(lift))
-        c["lift"] = straight_lift(lift).tolist()
-        for k in ("lift_mm", "contact", "touch_xyz"):      # a different lift: its height is not known any more
-            c.pop(k, None)
+        c["lift"], c["lift_mm"] = vertical_lift(t).tolist(), LIFT_MM
+        c.pop("contact", None)                             # measured along the old lift
+        if any(abs(h) > 1e-9 for h in heights):
+            c.pop("touch_xyz", None)
         done.append("the corners moved up to where the probe meets the pad ("
-                    + ", ".join(f"{n} {h:+.1f}" for n, h in zip(CORNERS, heights)) + " mm along the old lift) and the "
-                    "lift straightened about them; its height is unknown until the next check measures it from the gap")
+                    + ", ".join(f"{n} {h:+.1f}" for n, h in zip(CORNERS, heights)) + f" mm along the old lift); the "
+                    f"lift went {was}, and now goes {LIFT_MM:g} mm straight up, from the arm's geometry")
+    if a.mirror:
+        c["touch"] = [c["touch"][i] for i in ACROSS]
+        for k in ("touch_xyz", "touch_taught"):
+            if k in c:
+                c[k] = [c[k][i] for i in ACROSS]
+        if "contact" in c:
+            c["contact"]["heights"] = [c["contact"]["heights"][i] for i in ACROSS]
+        done.append("each corner swapped with the one across the window: E0 with E6, E2 with E4")
     c["before_adjust"] = before
     cfg_save(c)
     print(f"saved to {CFG}: " + "; ".join(done) + ". 'python collect.py adjust --undo' puts the previous poses back.")
     span, wide = base_turn(c["touch"], None)
     print(f"the corners turn the base by {span:.1f} degrees; the gripper's angle against E0: "
           + ", ".join(f"{n} {x:+.1f}" for n, x in zip(CORNERS[1:], gripper_angles(c["touch"])[1:])) + " degrees")
-    if a.straight or "lift_mm" not in c:
-        print("Next: run check, give the gap between the pad and the probe tip at E0, and save at the end.")
+    problem = corner_problem(c["touch"], c.get("touch_xyz"))
+    if problem:
+        print(problem)
+    print("Next: run check" + ("" if "lift_mm" in c else ", give the gap between the pad and the probe tip at E0,")
+          + " and save at the end.")
 
 
 def cmd_drift(a):
@@ -1514,14 +1575,14 @@ def parser():
         p.add_argument("--up", type=float, help=f"press, check: how far above the taught touch each press starts, mm "
                                                 f"(default {UP_MM:g}, or what check --save stored)")
         p.add_argument("--auto", action="store_true", help="check: ask nothing, use the load cell only")
-        p.add_argument("--lift-only", action="store_true", help="teach: keep the four corners, teach only the lifted pose again")
         p.add_argument("--across", type=float, default=0.0, help="adjust: move E6 and E4 this many mm further from E0 and E2")
         p.add_argument("--along", type=float, default=0.0, help="adjust: move E2 and E4 this many mm further from E0 and E6")
-        p.add_argument("--straight", action="store_true", help="adjust: straighten the lift so the gripper keeps its angle")
+        p.add_argument("--straight", action="store_true", help="adjust: replace the lift with one straight up, from the "
+                                                                "arm's geometry")
+        p.add_argument("--mirror", action="store_true", help="adjust: swap corners taught mirrored, E0 with E6 and E2 with E4")
         p.add_argument("--undo", action="store_true", help="adjust: put back the poses from before the last adjust")
         p.add_argument("--contact", help="adjust: with --straight, where the probe meets the pad above E0,E2,E6,E4, in mm "
                                          "along the lift, as check prints it (check --save records it instead)")
-        p.add_argument("--corners-only", action="store_true", help="teach: keep the lifted pose, teach only the four corners again")
         p.add_argument("--save", action="store_true",
                        help="check: store --clear, --up and the measured lift height in jelly_config.json as the defaults")
     return ap

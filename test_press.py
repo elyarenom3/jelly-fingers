@@ -33,14 +33,29 @@ CHECK = ["check", "--dev", "fake", "--finger", "DUMMY"]
 def synthetic_config():
     """
     Poses like my rig's: along the window (E0 to E2) the shoulder and elbow move, across it (E0 to E6) the base
-    turns 14 mm at 270 mm reach, and the lift raises the pad about 8 mm, mostly from the shoulder.
+    turns clockwise seen from above, 14 mm at 270 mm reach, and the lift is the one teach works out from the arm's
+    geometry, 8 mm straight up.
     """
     t0 = np.array([-0.9, 0.55, 2.4, -1.3, 1.7, 1.6])
     du = np.array([0.0, 0.08, -0.15, 0.0, 0.0, 0.0])
-    dv = np.array([collect.WIN_W / REACH, 0.0, 0.0, 0.0, 0.0, 0.0])
-    lift = np.array([0.0, -0.1, 0.05, 0.05, 0.0, 0.0])        # pose 5 minus pose 1, about 8 mm up, gripper kept level
-    return dict(hx_zero=0.0, hx_per_n=100000.0, keys=list(collect.Arm.KEYS), lift=lift.tolist(),
-                touch=[t0.tolist(), (t0 + du).tolist(), (t0 + dv).tolist(), (t0 + du + dv).tolist()])
+    dv = np.array([-collect.WIN_W / REACH, 0.0, 0.0, 0.0, 0.0, 0.0])
+    touch = [t0, t0 + du, t0 + dv, t0 + du + dv]
+    return dict(hx_zero=0.0, hx_per_n=100000.0, keys=list(collect.Arm.KEYS), lift=collect.vertical_lift(touch).tolist(),
+                touch=[t.tolist() for t in touch])
+
+
+MY_POSES = [  # joint angles of my taught corners and the x, y, z the arm's firmware reported for each
+    ([-0.901980703, 0.559902988, 2.446699357, -1.299281727, 1.644427405], [210.1065185, -265.8471704, 4.623515707]),
+    ([-0.908116626, 0.595184546, 2.284097393, -1.22565065, 1.644427405], [224.5804505, -287.7732525, 11.88321771]),
+    ([-0.874369049, 0.60438843, 2.465107126, -1.389786594, 1.647495366], [217.3553415, -259.9324639, 1.435907584]),
+    ([-0.872835068, 0.627398142, 2.265689624, -1.228718611, 1.645961385], [236.8110998, -282.3181875, 4.386457837]),
+    ([-0.872835068, 0.54609716, 2.425223626, -1.259398227, 1.589204096], [219.2438478, -261.3751036, 6.69455439]),
+    ([-0.872835068, 0.612058334, 2.27796147, -1.260932208, 1.590738077], [235.9632005, -281.3073507, 12.98308316]),
+    ([-0.908116626, 0.610524354, 2.457437222, -1.452679806, 1.590738077], [210.3288326, -269.5114918, 11.42971292]),
+    ([-0.905048665, 0.605922411, 2.282563412, -1.216446765, 1.590738077], [225.5170073, -287.1525932, 6.718024238]),
+]
+EVENING = [q + [1.6] for q, _ in MY_POSES[:4]]     # my teach at 17:30 on 11 Dec: E0, E2, E6, E4, read mirrored
+MORNING = [q + [1.6] for q, _ in MY_POSES[4:]]     # my teach earlier on 11 Dec, which check showed was the right way round
 
 
 def where(c, q, residual=False):
@@ -227,8 +242,9 @@ class Geometry(unittest.TestCase):
 
     def test_room_stops_short_of_the_nearest_limit(self):
         q = np.array(self.c["touch"][0])
-        q[1] = -1.43                                           # shoulder 0.14 rad from its limit, 0.03 kept back, 0.1 rad per 8 mm
-        self.assertAlmostEqual(collect.room_mm(self.arm, q, self.c), 8.8)
+        q[1] = -1.43                                           # shoulder 0.14 rad from its limit, 0.03 kept back
+        per_mm = abs(self.c["lift"][1]) / 8.0                  # the lift lowers the shoulder this much per mm
+        self.assertAlmostEqual(collect.room_mm(self.arm, q, self.c), 0.11 / per_mm)
 
     def test_press_heights_defaults_and_refusals(self):
         a = collect.parser().parse_args(PRESS)
@@ -245,8 +261,10 @@ class Geometry(unittest.TestCase):
 
     def test_geometry_reports_resolution_room_and_base_turn(self):
         g = collect.geometry(self.c, self.arm, 0.24, 12.0)
-        self.assertEqual(g["busiest"], "shoulder")
+        self.assertEqual(g["busiest"], "wrist")                 # it turns back what the shoulder and elbow turn
         self.assertAlmostEqual(g["tilt_deg"], 0.0)              # a straight lift turns nothing
+        self.assertAlmostEqual(g["rise"], 8.0, places=6)
+        self.assertAlmostEqual(g["slant_deg"], 0.0, places=4)
         self.assertAlmostEqual(g["step_mm"], 0.24)
         self.assertAlmostEqual(g["base_span"], np.degrees(collect.WIN_W / REACH))
         self.assertAlmostEqual(g["base_need"], np.degrees(collect.WIN_W / collect.R_GUESS_MM))
@@ -268,16 +286,35 @@ class Geometry(unittest.TestCase):
         self.assertEqual(collect.scale_from_gap(13.0, 12.0, 0.0, 8.0), 1.0)           # within 15%
         self.assertAlmostEqual(collect.scale_from_gap(35.0, 12.0, 2.0, 8.0), 3.5)     # surface 2 planned mm up
         self.assertEqual(collect.scale_from_gap(35.0, 12.0, 11.0, 8.0), 1.0)          # too little left to measure
-        self.assertEqual(collect.scale_from_gap(340.0, 12.0, 2.0, 8.0), 1.0)          # a typo: pose 5 at 272 mm
+        self.assertEqual(collect.scale_from_gap(340.0, 12.0, 2.0, 8.0), 1.0)          # a typo: one lift 272 mm
 
-    def test_straight_lift_keeps_the_gripper_level(self):
-        mine = np.radians([0.9, -4.4, -1.8, -1.0, -1.4, 0])   # my lift: the gripper turns 7.2 degrees as it rises
-        self.assertAlmostEqual(collect.lift_tilt(mine)[0], 7.2, places=6)
-        self.assertEqual(collect.lift_tilt(mine)[1], "gripper's angle")
-        straight = collect.straight_lift(mine)
-        np.testing.assert_allclose(np.degrees(straight), [0, -4.4, -1.8, 6.2, 0, 0], atol=1e-9)
-        self.assertAlmostEqual(collect.lift_tilt(straight)[0], 0.0)
-        np.testing.assert_allclose(collect.straight_lift(straight), straight)   # straightening twice changes nothing
+    def test_my_arms_geometry_gives_the_x_y_z_its_firmware_reports(self):
+        for q, xyz in MY_POSES:
+            np.testing.assert_allclose(collect.gripper_xyz(q), xyz, atol=1e-4)
+
+    def test_straight_up_raises_the_gripper_without_turning_it(self):
+        for q, _ in MY_POSES:
+            for height in (0.24, 8.0, 30.0):
+                d = collect.straight_up(np.array(q + [1.6]), height)
+                m = collect.lift_motion(np.array(q + [1.6]), d)
+                self.assertAlmostEqual(m["up"], height, places=6)
+                self.assertAlmostEqual(m["out"], 0.0, places=6)
+                self.assertEqual((d[0], d[4], d[5]), (0.0, 0.0, 0.0))   # base, roll and hand stay still
+                self.assertAlmostEqual(m["turn"], 0.0, places=9)
+        lift = collect.vertical_lift(MORNING)                  # one vector for the window, worked out in its middle
+        for q in MORNING:
+            m = collect.lift_motion(q, lift)
+            self.assertLess(abs(m["out"]), 0.3)                # straight up at every corner, within 0.3 mm in 8
+            self.assertTrue(7.0 < m["up"] < 9.0)
+
+    def test_my_lifts_were_not_straight_up(self):
+        e0 = np.array(EVENING[0])
+        raw = np.radians([0.9, -4.4, -1.8, -1.0, -1.4, 0])     # taught on 11 Dec: the gripper turns 7.2 degrees
+        self.assertAlmostEqual(collect.lift_tilt(raw)[0], 7.2, places=6)
+        self.assertEqual(collect.lift_tilt(raw)[1], "gripper's angle")
+        self.assertGreater(collect.lift_motion(e0, raw)["up"], 30.0)            # and was 4 times the 8 mm I took it as
+        evening = [0.0, -0.047553405, 0.012271846, 0.035281559, 0.0, 0.0]        # at 17:30, the wrist already held level
+        self.assertIn("8.3 mm up, 3.7 mm in toward the base", collect.lift_words(np.mean(EVENING, axis=0), evening))
 
     def test_corner_problem(self):
         self.assertIsNone(collect.corner_problem(self.c["touch"], None))
@@ -295,6 +332,17 @@ class Geometry(unittest.TestCase):
                       collect.corner_problem(self.c["touch"], swapped))
         sideways = [[REACH, 0, 100], [REACH, 28, 100], [REACH + 14, 0, 100], [REACH + 14, 28, 100]]
         self.assertIn("but it moves 1 mm out", collect.corner_problem(self.c["touch"], sideways))
+        mirrored = [self.c["touch"][i] for i in collect.ACROSS]                     # E0 taught where E6 is
+        self.assertIn("E6 and E4 are on the wrong side of E0 and E2", collect.corner_problem(mirrored, right))
+
+    def test_my_mirrored_teach_is_caught(self):
+        spots = [xyz for _, xyz in MY_POSES]
+        self.assertIn("the arm turned 1.8 degrees anticlockwise", collect.corner_problem(EVENING, spots[:4]))
+        self.assertIsNone(collect.corner_problem(MORNING, spots[4:]))
+        swapped = [EVENING[i] for i in collect.ACROSS]
+        self.assertIsNone(collect.corner_problem(swapped, [spots[i] for i in collect.ACROSS]))
+        for a, b in zip(swapped, MORNING):                     # and then they sit where the morning's were, within 4 mm
+            self.assertLess(np.linalg.norm((collect.gripper_xyz(a) - collect.gripper_xyz(b))[:2]), 4.0)
 
 
 class Motion(unittest.TestCase):
@@ -395,7 +443,7 @@ class Press(unittest.TestCase):
     def test_steps_stay_the_same_size_whatever_height_pose_5_was_taught_at(self):
         tall = synthetic_config()
         tall["lift"] = (3.5 * np.array(tall["lift"])).tolist()
-        tall["lift_mm"] = 28.0                                 # pose 5 taught 28 mm up, and measured
+        tall["lift_mm"] = 28.0                                 # a lift taught 28 mm up, and measured
         b1, b2 = Bench(), Bench(c=tall)
         b1.run(*PRESS, "--clear", "12", "--up", "1")
         b2.run(*PRESS, "--clear", "12", "--up", "1")
@@ -487,7 +535,7 @@ class Check(unittest.TestCase):
 
     def test_my_rig_today(self):
         """
-        My check on 10 Dec: pose 5 really about 28 mm up but taken as 8, the surface 8 mm above the taught
+        My check on 10 Dec: the taught lift really about 28 mm up but taken as 8, the surface 8 mm above the taught
         corners, and E6 and E4 taught almost on top of E0 and E2, so I saw the probe meet the pad there.
         """
         truth = synthetic_config()
@@ -499,10 +547,10 @@ class Check(unittest.TestCase):
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
         self.assertIn("1. The probe met the pad in the wrong place: E6 at E0, E4 at E2. The four taught corners differ "
                       "by only 0.2 degrees at the base", out)
-        self.assertIn("teach --corners-only", out)
-        self.assertIn("pose 5 is about 28 mm up, not 8", out)
+        self.assertIn("Re-teach the corners with 'python collect.py teach', turning the arm clockwise", out)
+        self.assertIn("one lift is about 28 mm, not 8", out)
         self.assertIn("not where the corners were taught", out)                # heights still corrected where they are
-        self.assertIn("Next: python collect.py teach --arm auto --corners-only, then", out)
+        self.assertIn("Next: python collect.py teach --arm auto, then", out)
         self.assertIn("Save the corrected", " ".join(b.asked))                # Enter there means yes
         self.assertAlmostEqual(b.saved["lift_mm"], 28.0, delta=1.5)
         self.assertNotEqual(b.saved["touch"], c["touch"])                      # never the lift height without the corners
@@ -512,7 +560,7 @@ class Check(unittest.TestCase):
         b = Bench(surface=lambda u, v: 8.0, scale=3.5, stiffness=0.4,
                   answers={"gap between the pad": "34", "Save the corrected": "y"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("The 34 mm gap at E0 means pose 5 is about 28 mm up, not 8", out)
+        self.assertIn("The 34 mm gap at E0 means one lift is about 28 mm, not 8", out)
         self.assertIn("8.0 mm above the taught touch at E0", out)
         self.assertAlmostEqual(b.saved["lift_mm"], 28.0, delta=1.0)
         b.answers = {"Save the corrected": "y"}                # no gap this time: the scale is known now
@@ -532,7 +580,7 @@ class Check(unittest.TestCase):
     def test_an_impossible_gap_is_ignored(self):
         b = Bench(answers={"gap between the pad": "340"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("The 340 mm gap at E0 would put pose 5 224 mm up, which can't be right, so I ignored it", out)
+        self.assertIn("The 340 mm gap at E0 would make one lift 224 mm, which can't be right, so I ignored it", out)
         self.assertIsNone(b.saved)
 
     def test_a_steady_offset_is_not_called_contact(self):
@@ -597,7 +645,7 @@ class Check(unittest.TestCase):
                            "clear of the cradle": "n"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
         self.assertIn("dragged on the way up over E0, E2, E6, E4, centre", out)
-        self.assertIn("Re-teach pose 5", out)
+        self.assertIn("although the lift goes straight up by the arm's geometry", out)
         self.assertIn("carrier reached the cradle while pressing over E0, E2, E6, E4, centre", out)
         self.assertIn("--fmax", out)
         self.assertIn("first move still came in low", out)
@@ -686,11 +734,31 @@ class Check(unittest.TestCase):
         self.assertIn("more than --max-steps 40. Use --max-steps 58", out)
         self.assertIn("--max-steps 58", out.splitlines()[-1])
 
+    def test_a_gap_does_not_overrule_the_arms_geometry(self):
+        c = dict(synthetic_config(), lift_mm=8.0)              # as teach saves it now
+        b = Bench(c=c, answers={"gap between": "20", "Save the corrected": "y"})
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("would make one lift 13.2 mm, but the arm's geometry makes it 8 mm straight up", out)
+        self.assertNotIn("means one lift is about", out)
+        self.assertIsNone(b.saved)                             # nothing to save: the corners sit on the surface
+        self.assertNotIn("should I straighten the lift", out)  # it is straight already
+        self.assertIn("by the arm's geometry one lift moves the gripper 8.0 mm up and 0.0 mm sideways or along the "
+                      "jaw: straight up", out)
+
+    def test_a_slanted_lift_is_named_as_the_cause(self):
+        c = synthetic_config()
+        c["touch"] = [list(q) for q in MORNING]
+        c["lift"] = [0.0, -0.047553405, 0.012271846, 0.035281559, 0.0, 0.0]     # what teach saved at 17:30 on 11 Dec
+        out = Bench(c=c).run(*CHECK, "--auto", "--clear", "12", "--up", "1")
+        self.assertIn("1. The lift is 24 degrees off vertical: by the arm's geometry it moves the pad 3.7 mm sideways or "
+                      "along the jaw for every 8.3 mm up", out)
+        self.assertIn("Next: python collect.py adjust --straight, then", out)
+
     def test_a_step_under_one_encoder_count_is_only_mentioned(self):
         c = synthetic_config()
-        c["lift"] = (0.4 * np.array(c["lift"])).tolist()      # busiest joint 0.04 rad: one count is 0.31 mm, a step 0.24
+        c["lift"] = (0.4 * np.array(c["lift"])).tolist()      # busiest joint 0.021 rad: one count is 0.59 mm, a step 0.24
         out = Bench(c=c).run(*CHECK, "--auto", "--clear", "12", "--up", "1")
-        self.assertIn("One encoder count of the shoulder joint moves the pad about 0.31 mm", out)
+        self.assertIn("One encoder count of the wrist joint moves the pad about 0.59 mm", out)
         self.assertIn("1. Nothing to change", out)
 
     def test_a_tilted_lift_is_named_as_the_cause(self):
@@ -739,18 +807,53 @@ class Adjust(unittest.TestCase):
         c["lift"] = np.radians([0.9, -4.4, -1.8, -1.0, -1.4, 0]).tolist()             # my lift on 11 Dec
         b = Bench(c=c)
         out = b.run("adjust", "--straight", "--across", "2", "--contact", "5.88,4.87,5.88,6.87")
-        self.assertIn("turns the gripper's angle by -7.2 degrees, the base by +0.9 and the roll by -1.4", out)
-        np.testing.assert_allclose(np.degrees(b.saved["lift"]), [0, -4.4, -1.8, 6.2, 0, 0], atol=1e-9)
+        self.assertIn("turning the gripper -7.2 degrees, and now goes 8 mm straight up, from the arm's geometry", out)
+        np.testing.assert_allclose(b.saved["lift"], collect.vertical_lift(b.saved["touch"]))
+        self.assertEqual(b.saved["lift_mm"], 8.0)
         old = np.array(c["lift"]) / 8.0                        # one mm along the old lift
         t0 = np.array(c["touch"])
         np.testing.assert_allclose(b.saved["touch"][0], t0[0] + 5.88 * old)          # E0: where the probe met it
         np.testing.assert_allclose(b.saved["touch"][1], t0[1] + 4.87 * old)          # E2 likewise, nothing else
         np.testing.assert_allclose(b.saved["touch"][2], t0[2] + 2 / 14 * (t0[2] - t0[0]) + 5.88 * old)
-        self.assertNotIn("lift_mm", b.saved)
         b.c = b.saved
         b.run("adjust", "--undo")
         self.assertEqual((b.saved["touch"], b.saved["lift"]), (c["touch"], c["lift"]))
         self.assertNotIn("before_adjust", b.saved)
+        self.assertNotIn("lift_mm", b.saved)                   # put back as it was: never measured
+
+    def test_mirror_swaps_the_corners_across_and_undo(self):
+        c = synthetic_config()
+        c["touch"] = [c["touch"][i] for i in collect.ACROSS]  # taught mirrored, as I did at 17:30 on 11 Dec
+        right = [[REACH, 0, 100], [REACH + 28, 0, 100], [REACH, 14, 100], [REACH + 28, 14, 100]]
+        c["touch_xyz"] = [right[i] for i in collect.ACROSS]
+        c["contact"] = dict(lift=c["lift"], lift_mm=8.0, heights=[1.0, 2.0, 3.0, 4.0])
+        b = Bench(c=c)
+        out = b.run("adjust", "--mirror")
+        self.assertIn("each corner swapped with the one across the window: E0 with E6, E2 with E4", out)
+        self.assertNotIn("wrong side", out)
+        self.assertEqual(b.saved["touch"], synthetic_config()["touch"])
+        self.assertEqual(b.saved["touch_xyz"], right)
+        self.assertEqual(b.saved["contact"]["heights"], [3.0, 4.0, 1.0, 2.0])
+        np.testing.assert_allclose(b.saved["lift"], c["lift"])  # the middle of the window is the same
+        b.c = b.saved
+        b.run("adjust", "--undo")
+        self.assertEqual(b.saved["touch"], c["touch"])
+
+    def test_my_config_mirrored_and_straightened(self):
+        c = synthetic_config()
+        c["touch"] = [list(q) for q in EVENING]
+        c["touch_xyz"] = [xyz for _, xyz in MY_POSES[:4]]
+        c["lift"] = [0.0, -0.047553405, 0.012271846, 0.035281559, 0.0, 0.0]     # what teach saved at 17:30
+        b = Bench(c=c)
+        out = b.run("adjust", "--mirror", "--straight", "--contact", "0,0,0,0")
+        self.assertIn("the lift went 8.3 mm up, 3.7 mm in toward the base", out)
+        self.assertEqual(b.saved["touch"], [EVENING[i] for i in collect.ACROSS])
+        self.assertEqual(b.saved["touch_xyz"], [MY_POSES[i][1] for i in collect.ACROSS])   # nothing moved but names
+        self.assertEqual(b.saved["lift_mm"], 8.0)
+        m = collect.lift_motion(np.mean(EVENING, axis=0), b.saved["lift"])
+        self.assertAlmostEqual(m["up"], 8.0, places=6)
+        self.assertAlmostEqual(m["out"], 0.0, places=6)
+        self.assertIsNone(collect.corner_problem(b.saved["touch"], b.saved["touch_xyz"]))
 
     def test_straight_uses_what_check_saved(self):
         c = synthetic_config()
@@ -775,8 +878,7 @@ class Adjust(unittest.TestCase):
         for argv, c in ((["adjust"], synthetic_config()), (["adjust", "--undo"], synthetic_config()),
                         (["adjust", "--straight"], synthetic_config()),                  # nothing says where the probe meets
                         (["adjust", "--straight", "--contact", "1,2,3"], synthetic_config()),
-                        (["adjust", "--straight", "--contact", "0,0,0,0"],
-                         dict(synthetic_config(), lift=[0, 0.005, 0, 0.2, 0, 0]))):
+                        (["adjust", "--mirror", "--across", "2"], synthetic_config())):
             with self.assertRaises(SystemExit):
                 Bench(c=c).run(*argv)
 
@@ -827,45 +929,40 @@ class Teach(unittest.TestCase):
     def setUp(self):
         self.truth = synthetic_config()
         self.corners = [np.array(t) for t in self.truth["touch"]]
-        self.lifted = self.corners[0] + np.array(self.truth["lift"])
         self.poses = {"nearest E0": self.corners[0], "nearest E2": self.corners[1], "nearest E6": self.corners[2],
-                      "nearest E4": self.corners[3], "LIFTED": self.lifted}
+                      "nearest E4": self.corners[3]}
 
-    def test_stores_the_corners_and_measures_the_lift(self):
+    def test_stores_the_corners_and_works_out_the_lift(self):
         b = Bench(c=dict(hx_zero=0.0, hx_per_n=100000.0), truth=self.truth)
         out = self.teach(b, self.poses)
         self.assertEqual([m[0] for m in b.arm.moves], ["limp", "stiff"])
         np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])   # hand set to G_OPEN
-        np.testing.assert_allclose(b.saved["lift"], self.truth["lift"])
-        self.assertNotIn("lift_mm", b.saved)
+        np.testing.assert_allclose(b.saved["lift"], collect.vertical_lift(self.corners))
+        self.assertEqual(b.saved["lift_mm"], 8.0)
         self.assertEqual(len(b.saved["touch_xyz"]), 4)
-        self.assertIn("I take the lift as 8 mm until check measures it", out)
+        self.assertEqual(sum("nearest E" in p for p in b.asked), 4)
+        self.assertIn("Lift the arm clear of the probe", " ".join(b.asked))
+        self.assertIn("the lift goes 8 mm straight up, from the arm's geometry", out)
         self.assertIn("from the arm, roughly: E0 to E2 28.0 mm (window 28), E0 to E6 14.0 mm (window 14)", out)
         self.assertIn("the gripper's angle against E0: E2 -4.0, E6 +0.0, E4 -4.0 degrees", out)
         self.assertIn("the corners turn the base by 3.0 degrees", out)
         self.assertIn("E6 ●──────● E0    jaw-tip end", out)                   # my carrier, shown before the corners
-        self.assertIn("saved 5 poses", out)
+        self.assertIn("left and right swap", out)
+        self.assertIn("saved the four corners", out)
 
-    def test_a_lift_that_turns_the_gripper_is_straightened(self):
-        self.poses["LIFTED"] = self.corners[0] + np.array([0.01, -0.1, 0.05, -0.02, 0.03, 0])
-        b = Bench(c=dict(hx_zero=0.0, hx_per_n=100000.0), truth=self.truth)
-        out = self.teach(b, self.poses)
-        self.assertIn("The lift as taught turns the gripper's angle by -4.0 degrees, the base by +0.6 and the roll by +1.7",
-                      out)
-        np.testing.assert_allclose(b.saved["lift"], [0, -0.1, 0.05, 0.05, 0, 0], atol=1e-12)
-
-    def test_firmware_without_xyz_drops_a_stale_lift_height(self):
+    def test_teach_forgets_what_belonged_to_older_corners(self):
         c = synthetic_config()
-        c["lift_mm"], c["touch_xyz"] = 20.0, [[0, 0, 0]] * 4
-        b = Bench(c=c, xyz=False)
-        out = self.teach(b, self.poses)
-        self.assertNotIn("lift_mm", b.saved)
-        self.assertNotIn("touch_xyz", b.saved)
-        self.assertIn("I take the lift as 8 mm until check measures it", out)
+        c.update(lift_mm=28.0, touch_taught=c["touch"], contact=dict(lift=c["lift"], lift_mm=28.0, heights=[1] * 4),
+                 before_adjust=dict(touch=c["touch"]), clear=20.0, up=2.0, touch_xyz=[[0, 0, 0]] * 4)
+        b = Bench(c=c, truth=self.truth, xyz=False)            # and firmware without x, y, z
+        self.teach(b, self.poses)
+        for k in ("touch_taught", "contact", "before_adjust", "touch_xyz"):
+            self.assertNotIn(k, b.saved)
+        self.assertEqual((b.saved["lift_mm"], b.saved["clear"], b.saved["up"]), (8.0, 20.0, 2.0))
 
     def test_corners_that_do_not_cross_the_window_are_taught_again(self):
-        bad = [self.corners[0] + np.array([0.003, 0, 0, 0, 0, 0]),             # E6 and E4 on top of E0 and E2
-               self.corners[1] + np.array([0.003, 0, 0, 0, 0, 0])]
+        bad = [self.corners[0] + np.array([-0.003, 0, 0, 0, 0, 0]),            # E6 and E4 on top of E0 and E2
+               self.corners[1] + np.array([-0.003, 0, 0, 0, 0, 0])]
         self.poses["nearest E6"], self.poses["nearest E4"] = [bad[0], self.corners[2]], [bad[1], self.corners[3]]
         self.poses["nearest E0"], self.poses["nearest E2"] = [self.corners[0]] * 2, [self.corners[1]] * 2
         b = Bench(c=dict(hx_zero=0.0, hx_per_n=100000.0), truth=self.truth)
@@ -873,6 +970,15 @@ class Teach(unittest.TestCase):
         self.assertIn("The four corners differ by only 0.2 degrees at the base", out)
         self.assertIn("E0 to E6 at", out)
         self.assertEqual(sum("Teach the four corners again" in p for p in b.asked), 1)
+        np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])
+
+    def test_a_mirrored_teach_is_taught_again(self):
+        for n, key in enumerate(("nearest E0", "nearest E2", "nearest E6", "nearest E4")):
+            self.poses[key] = [self.corners[collect.ACROSS[n]], self.corners[n]]   # first read from the gel side
+        b = Bench(c=dict(hx_zero=0.0, hx_per_n=100000.0), truth=self.truth)
+        out = self.teach(b, self.poses)
+        self.assertIn("E6 and E4 are on the wrong side of E0 and E2", out)
+        self.assertIn("adjust --mirror", out)
         np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])
 
     def test_my_teach_on_11_dec_is_accepted(self):
@@ -891,34 +997,6 @@ class Teach(unittest.TestCase):
         self.assertIn("The gripper points 12 degrees differently between corners (E6 -12 against E0)", out)
         np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])
 
-    def test_corners_only_keeps_the_lift(self):
-        c = synthetic_config()
-        c["lift_mm"], c["touch_taught"] = 28.0, c["touch"]
-        c["touch"] = [(np.array(t) + 0.01).tolist() for t in c["touch"]]     # corners from an older teach
-        b = Bench(c=c, truth=self.truth)
-        out = self.teach(b, self.poses, "--corners-only")
-        self.assertFalse(any("LIFTED" in p for p in b.asked))
-        self.assertIn("Lift the arm clear of the probe", " ".join(b.asked))
-        np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])
-        self.assertEqual(b.saved["lift"], c["lift"])
-        self.assertEqual(b.saved["lift_mm"], 28.0)
-        self.assertNotIn("touch_taught", b.saved)
-        self.assertIn("saved the four corners", out)
-
-    def test_lift_only_keeps_the_corners_and_asks_again_for_a_pure_tilt(self):
-        e0 = self.corners[0]
-        self.poses["LIFTED"] = [e0 + np.array([0, 0.005, 0.005, -0.19, 0, 0]),       # the gripper pivoted about the wrist
-                                self.lifted]                                         # then lifted by the forearm
-        c = synthetic_config()
-        b = Bench(c=c, truth=self.truth)
-        out = self.teach(b, self.poses, "--lift-only")
-        self.assertIn("moves the shoulder and elbow by less than a degree", out)
-        self.assertEqual(sum("LIFTED" in p for p in b.asked), 2)
-        self.assertEqual(sum("nearest E" in p for p in b.asked), 0)
-        self.assertEqual(b.saved["touch"], c["touch"])
-        np.testing.assert_allclose(b.saved["lift"], c["lift"])
-        self.assertIn("saved the lifted pose", out)
-
     def test_corners_taught_the_wrong_way_round_are_taught_again(self):
         flipped = [self.corners[1], self.corners[0], self.corners[3], self.corners[2]]   # E0 and E2 swapped, E6 and E4
         for key, wrong, right in zip(("nearest E0", "nearest E2", "nearest E6", "nearest E4"), flipped, self.corners):
@@ -928,9 +1006,10 @@ class Teach(unittest.TestCase):
         self.assertIn("further out for E0 and E6 than for E2 and E4", out)
         np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])
 
-    def test_both_only_flags_are_refused(self):
-        with self.assertRaises(SystemExit):
-            Bench().run("teach", "--arm", "fake", "--lift-only", "--corners-only")
+    def test_the_old_lift_flags_are_gone(self):
+        for flag in ("--lift-only", "--corners-only"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                collect.parser().parse_args(["teach", flag])
 
 
 if __name__ == "__main__":
