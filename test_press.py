@@ -462,11 +462,28 @@ class Press(unittest.TestCase):
         for s in b.step_heights():
             self.assertAlmostEqual(s[0], 2.76)                 # the steps still begin at --up
 
+    def test_a_pad_higher_than_the_corners_is_felt_on_the_way_down(self):
+        b = Bench(surface=lambda u, v: 2.5, stiffness=2.0)     # the pad really sits 2.5 mm above the corners
+        out = b.run(*PRESS, "--clear", "12", "--up", "1")
+        self.assertEqual(out.count("(felt the pad on the way down, 2 to 3 mm up)"), 3)
+        self.assertIn("3 of 3 presses felt the pad on the way down, up to 3 mm above the taught touch", out)
+        self.assertGreaterEqual(b.lowest(), 2.5 - collect.DROP_MM)          # never pushed in more than one drop step
+        for s in b.step_heights(real=True):                    # each press starts above the pad ...
+            self.assertGreater(s[0], 2.5)
+        firsts = {}
+        for r in b.log.rows:                                   # ... and records it coming on
+            if r["step"] > 0:
+                firsts.setdefault(r["press"], r["force_n"])
+        self.assertEqual(len(firsts), 3)
+        self.assertTrue(all(f < 0.5 for f in firsts.values()), firsts)
+
     def test_waits_at_clear_and_starts_at_up(self):
         b = Bench()
         b.run(*PRESS, "--clear", "12", "--up", "1")
         self.assertIn("waiting 12 mm above the probe", b.out)
         self.assertIn("steps down 0.24 mm at a time", b.out)
+        self.assertIn("the last 6 mm of each drop read the load cell", b.out)
+        self.assertNotIn("felt the pad", b.out)                # the pad is where the corners say
         moves = b.arm.moves
         first = [k for k, m in enumerate(moves) if m[0] == "goto" and m[2] == 0.15
                  and not (moves[k - 1][0] == "goto" and moves[k - 1][2] == 0.15)]
@@ -474,7 +491,7 @@ class Press(unittest.TestCase):
         for k in first:                                        # the glide down ends 1 mm up, then the steps begin
             self.assertEqual(moves[k - 1][0], "send")
             self.assertAlmostEqual(where(b.c, moves[k - 1][1])[2], 1.0)
-        quiet = [(h, f) for u, v, h, f in b.rig.trace if h > 5]
+        quiet = [(h, f) for u, v, h, f in b.rig.trace if h > 1.0 + collect.WATCH_MM + 0.5]   # above the watched drop
         self.assertTrue(all(f == 0.0 for h, f in quiet))       # nothing touched in the air
         self.assertGreaterEqual(sum(abs(h - 12.0) < 1e-6 for h, f in quiet), 21)   # 5 zero readings, 2 frames a press
         self.assertAlmostEqual(min(h for h, f in quiet), 12.0)                     # never below the waiting height
@@ -707,7 +724,7 @@ class Check(unittest.TestCase):
         self.assertTrue(all(f == 0.0 for u, v, h, f in b.rig.trace if h > 2.0))       # never low in the air
         b.arm.moves, b.rig.trace = [], []
         b.run(*PRESS, "--clear", "12", "--up", "1")
-        quiet = [h for u, v, h, f in b.rig.trace if h > 5.0]
+        quiet = [h for u, v, h, f in b.rig.trace if h > 1.0 + collect.WATCH_MM + 0.5]   # above the watched drop
         count_mm = 2.5 * collect.Arm.COUNT / np.abs(collect.mm(b.c, 1.0)[:5]).max()   # what goto corrects down to
         self.assertAlmostEqual(min(quiet), 12.0, delta=count_mm)   # it really waits 12 mm up, not 25 mm lower
         self.assertEqual(len(b.step_heights()), 3)

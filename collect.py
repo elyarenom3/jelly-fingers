@@ -55,6 +55,8 @@ UP_MM = 1.0                      # press: each press starts this far above the t
 STEP_MM = 0.24                   # press: each step down, mm
 DROP_MM = 1.0                    # press: the drop from the waiting pose to each press start comes down this far at a time;
                                  # with stiff servos (--pgain 48) 5 mm jumps from 42 mm up bounced the pad onto the dummy
+WATCH_MM = 6.0                   # press: the last this many mm of each drop read the load cell after every step, so a pad
+                                 # sitting higher than the corners say is felt and pressed from just above, not pushed into
 HOVER_MM = 40.0                  # the first move of a run arrives this far above the waiting pose, if the joints allow it
 PARK_MM = 50.0                   # a run ends with the pad at least this far above E0: the next run's first move, made
                                  # before the arm's sag is learned again, drops by that sag and must not reach the probe
@@ -898,17 +900,46 @@ def step_down(arm, dev, c, a, start, zero, on_frame=None):
     return forces, "max steps"
 
 
+def watch_down(arm, dev, c, t, top, bottom, zero):
+    """
+    The end of a press's drop, from top down to bottom mm above touch pose t, DROP_MM at a time, reading the load cell
+    after every step, so a pad that sits higher than the corners say is felt here instead of pushed into unrecorded.
+    A reading above F_TOUCH counts when a second one, taken without moving further, is above it too: a jolt has passed
+    by then. Returns the planned height of the step that touched (None if it got to bottom without touching), holding
+    the arm there, and the readings that did not last.
+    """
+    def force():
+        return (float(dev.load_raw()) - zero) / c["hx_per_n"]
+
+    n = max(1, int(np.ceil((top - bottom) / DROP_MM - 1e-9)))
+    spd = int(np.clip(np.abs(mm(c, (top - bottom) / n)).max() / arm.COUNT / DESCENT_DT * 1.3, 40, 1500))
+    jolts = []
+    for i in range(1, n + 1):
+        h = top - (top - bottom) * i / n
+        arm.send(t + mm(c, h), spd=spd, acc=30)
+        time.sleep(DESCENT_DT)
+        f = force()
+        if f > F_TOUCH:
+            if force() > F_TOUCH:
+                arm.send(arm.read(), spd=300, acc=30)         # hold where it touched
+                return h, jolts
+            jolts.append(f)
+    return None, jolts
+
+
 def cmd_press(a):
     arm, dev, c = Arm(a.arm, skip=a.dev), Readout(a.dev), cfg_load()
     need(c, "hx_per_n", "run 'python collect.py scale' first")
     need(c, "touch", "run 'python collect.py teach' first")
     clear, up = press_heights(a, c, arm)
     gain = press_gain(a, c)
+    watch = min(WATCH_MM, clear - up)
     print(f"waiting {clear:g} mm above the probe between presses, each press starts {up:g} mm above the taught touch "
-          f"and steps down {a.step:g} mm at a time" + (f", servo gain {gain}" if gain > 16 else ""))
+          f"and steps down {a.step:g} mm at a time" + (f", servo gain {gain}" if gain > 16 else "")
+          + f"; the last {watch:g} mm of each drop read the load cell")
     log = Log(a.out or f"presses_{a.finger}.csv")
     rng = np.random.default_rng()
-    stopped, jolts = None, []
+    stopped, jolts, early, done = None, [], [], 0
     try:
         jolts += approach(arm, c, touch_pose(c, 0, 0) + mm(c, clear), dev)  # up and over the rig, then down, watching
         raise_gain(arm, gain)
@@ -929,8 +960,15 @@ def cmd_press(a):
             for _ in range(2):                                 # two unloaded frames per press
                 _, raw = dev.frame()
                 log.row(raw, t=time.time(), step=0, force_n=0.0, **meta)
-            glide(arm, start, seconds=0.3 + 0.03 * (clear - up), steps=max(8, int(np.ceil((clear - up) / DROP_MM))),
-                  settle=False)                                # down to the start, together, DROP_MM at a time
+            if clear - up - watch > 1e-9:                      # down to the start, together, DROP_MM at a time ...
+                glide(arm, start + mm(c, watch), seconds=0.3 + 0.03 * (clear - up - watch),
+                      steps=max(8, int(np.ceil((clear - up - watch) / DROP_MM - 1e-9))), settle=False)
+            felt, more = watch_down(arm, dev, c, t, up + watch, up, zero)   # ... the last mm reading the load cell
+            jolts += more
+            if felt is not None:                               # the pad sits higher than the corners say: press from
+                early.append(felt)                             # --up above the last step that did not touch it
+                start = t + mm(c, min(felt + DROP_MM + up, clear))
+                glide(arm, start, seconds=0.3, steps=4, settle=False)
             kept = []
 
             def keep(step, f, raw, meta=meta):
@@ -940,8 +978,10 @@ def cmd_press(a):
 
             forces, why = step_down(arm, dev, c, a, start, zero, keep)
             glide(arm, wait, seconds=0.6, steps=8, settle=False)               # straight back up along the lift
+            done += 1
             print(f"press {n + 1}/{a.n}  u={u:.2f} v={v:.2f}  peak {max(forces, default=0.0):.2f} N  "
-                  f"{len(forces)} steps  {len(kept)} frames kept")
+                  f"{len(forces)} steps  {len(kept)} frames kept"
+                  + (f"  (felt the pad on the way down, {felt:g} to {felt + DROP_MM:g} mm up)" if felt is not None else ""))
     except Blocked as e:
         stopped = str(e)
     finally:
@@ -950,6 +990,10 @@ def cmd_press(a):
             arm.gain_reset()
         arm.close()
         file_summary(log.f.name, a.finger)
+    if early:
+        print(f"{len(early)} of {done} presses felt the pad on the way down, up to {max(early) + DROP_MM:g} mm above the "
+              f"taught touch, and pressed from just above it instead: the surface sits higher than the corners say. Run "
+              f"check and save before the next run.")
     if jolts:
         print(jolt_words(jolts))
     if stopped:
