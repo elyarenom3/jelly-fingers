@@ -60,7 +60,8 @@ F_TOUCH = 0.02                   # newtons: anything above this counts as contac
 F_GUARD = 0.05                   # newtons: a rise this big while the pad should move through air stops the arm
 TILT_DEG = 3.0                   # a lifted pose that turns the wrist or roll by more than this is a tilt, not a lift
 MARGIN = 0.03                    # radians kept between a planned pose and a joint limit
-COARSE_MM = 1.0                  # check: steps while it searches down from the waiting height for the surface
+COARSE_MM = 1.0                  # check: how far below the surface something must be felt to count as touching there
+DESCENT_DT = 0.05                # check: seconds per press step on the slow way down to the surface
 SEARCH_MM = 10.0                 # check: how far below the taught touch it keeps searching
 FLAT_MM = 0.3                    # check: corners further than this from the surface get moved onto it when saving
 BUMP_MM = 0.7                    # check: a point further than this from the fitted surface means it is not flat
@@ -927,40 +928,36 @@ def height_of(c, t, q):
 
 def find_surface(arm, dev, c, a, t, clear, zero):
     """
-    Comes down from the waiting pose over touch pose t until the load cell feels the pad, COARSE_MM at a time. Then
-    it goes back up two coarse steps, so that whatever stayed loaded lets go, zeros the load cell there, and comes
-    down again in press steps, on to the force limit as a press would.
-    Returns surface (mm above the taught touch where the arm was told to be, halfway between the last press step in
-    the air and the first in contact; None if it never felt anything), sag (how much lower than that the encoders
-    put the pad at the first coarse contact), forces (one per press step), why it stopped, and stiff (newtons per mm
-    after contact, None with fewer than two steps in contact).
+    Comes down from the waiting pose over touch pose t in one slow, smooth move, a.step mm at a time without
+    stopping, reading the load cell after every step, and stops at the first touch. From there it presses on in
+    press steps to the force limit, as a press would, so it touches the probe once.
+    Returns surface (mm above the taught touch where the arm was told to be, half a step above the step that first
+    felt it; None if nothing was felt down to SEARCH_MM below the taught touch), sag (how much lower than that the
+    encoders put the pad at that moment), forces (one per press step), why it stopped, and stiff (newtons per mm
+    while pressing, None with fewer than two readings).
     """
-    def force(z):
-        return float(np.mean([dev.load_raw() for _ in range(2)]) - z) / c["hx_per_n"]
+    def force():
+        return (float(dev.load_raw()) - zero) / c["hx_per_n"]
 
-    h, hit = clear, None
-    while h - COARSE_MM >= -SEARCH_MM - 1e-9:
-        h -= COARSE_MM
-        arm.goto(t + mm(c, h), seconds=0.15, fix=1)
-        time.sleep(0.1)
-        if force(zero) > F_TOUCH:
-            hit = h
-            break
     r = dict(surface=None, sag=None, forces=[], why="nothing felt", stiff=None)
+    dt = DESCENT_DT
+    spd = int(np.clip(np.abs(mm(c, a.step)).max() / arm.COUNT / dt * 1.3, 40, 1500))
+    hit, first = None, 0.0
+    for i in range(1, int(np.ceil((clear + SEARCH_MM) / a.step)) + 1):
+        h = clear - i * a.step
+        arm.send(t + mm(c, h), spd=spd, acc=30)
+        time.sleep(dt)
+        f = force()
+        if f > F_TOUCH:
+            hit, first = h, f
+            break
     if hit is None:
         return r
     r["sag"] = hit - height_of(c, t, arm.read())
-    top = min(hit + 2 * COARSE_MM, clear)
-    arm.goto(t + mm(c, top), seconds=0.5)
-    time.sleep(0.3)
-    zero = float(np.mean([dev.load_raw() for _ in range(5)]))
-    r["forces"], r["why"] = step_down(arm, dev, c, a, t + mm(c, top), zero)
-    k = [i + 1 for i, f in enumerate(r["forces"]) if f > F_TOUCH]
-    if k:
-        r["surface"] = top - (k[0] - 0.5) * a.step
-        f = np.array(r["forces"][k[0] - 1:])
-        if len(f) >= 2:
-            r["stiff"] = float(np.polyfit(np.arange(len(f)) * a.step, f, 1)[0])
+    r["surface"] = hit + 0.5 * a.step
+    r["forces"], r["why"] = step_down(arm, dev, c, a, t + mm(c, hit), zero)
+    f = np.array([first] + r["forces"])
+    r["stiff"] = float(np.polyfit(np.arange(len(f)) * a.step, f, 1)[0]) if len(f) >= 2 else None
     return r
 
 
@@ -1183,7 +1180,7 @@ def cmd_check(a):
           + f". One encoder count of the {g['busiest']} joint is {g['per_count']:.2f} mm of it.")
     print(f"the corners turn the base by {g['base_span']:.1f} degrees; a {WIN_W:g} mm window needs about "
           f"{g['base_need']:.0f}")
-    print(f"waiting {clear:g} mm up, searching down {COARSE_MM:g} mm at a time for the surface, then pressing in steps of "
+    print(f"waiting {clear:g} mm up, coming down slowly to the surface and pressing on from there in steps of "
           f"{a.step:g} mm; the first move hovers {g['hover']:.0f} mm above the waiting pose"
           + (f"; servo gain {gain}" if gain > 16 else ""))
     zero = np.array([dev.load_raw() for _ in range(10)], dtype=float)

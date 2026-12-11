@@ -463,7 +463,7 @@ class Check(unittest.TestCase):
         self.assertIn("corners moved onto the surface", out)
         self.assertEqual(b.saved["touch_taught"], b.c["touch"])
         for t, (u, v) in zip(b.saved["touch"], ((0, 0), (1, 0), (0, 1), (1, 1))):
-            np.testing.assert_allclose(where(b.c, t), [u, v, 5.92], atol=1e-9)
+            np.testing.assert_allclose(where(b.c, t), [u, v, 5.88], atol=1e-9)
         out = b.again(*CHECK, "--clear", "12", "--up", "1")   # the corners now sit on the surface
         self.assertIn("1. Nothing to change", out)
         b.arm.moves, b.rig.trace = [], []                     # look at the press run only
@@ -474,15 +474,15 @@ class Check(unittest.TestCase):
     def test_uneven_surface_corrects_each_corner(self):
         b = Bench(surface=lambda u, v: 1.5 * u, answers={"Save the corrected": "y"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("1.4 mm above at E2", out)
-        self.assertIn("1.4 mm above at E4", out)
+        self.assertIn("1.6 mm above at E2", out)
+        self.assertIn("1.6 mm above at E4", out)
         out = b.again(*CHECK, "--clear", "12", "--up", "1")
         self.assertIn("1. Nothing to change", out)
 
     def test_a_bump_in_the_middle_means_not_flat(self):
         b = Bench(surface=lambda u, v: 1.5 if abs(u - 0.5) < 0.2 and abs(v - 0.5) < 0.2 else 0.0)
         out = b.run(*CHECK, "--auto", "--clear", "12", "--up", "1")
-        self.assertIn("The surface is not flat: centre is +1.2 mm off the best fit", out)
+        self.assertIn("The surface is not flat: centre is +1.3 mm off the best fit", out)
         self.assertNotIn("not where the corners were taught", out)
 
     def test_my_rig_today(self):
@@ -500,7 +500,7 @@ class Check(unittest.TestCase):
         self.assertIn("1. The probe met the pad in the wrong place: E6 at E0, E4 at E2. The four taught corners differ "
                       "by only 0.2 degrees at the base", out)
         self.assertIn("teach --corners-only", out)
-        self.assertIn("pose 5 is about 27.8 mm up, not 8", out)
+        self.assertIn("pose 5 is about 28 mm up, not 8", out)
         self.assertIn("not where the corners were taught", out)                # heights still corrected where they are
         self.assertIn("Next: python collect.py teach --arm auto --corners-only, then", out)
         self.assertIn("Save the corrected", " ".join(b.asked))                # Enter there means yes
@@ -512,8 +512,8 @@ class Check(unittest.TestCase):
         b = Bench(surface=lambda u, v: 8.0, scale=3.5, stiffness=0.4,
                   answers={"gap between the pad": "34", "Save the corrected": "y"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("The 34 mm gap at E0 means pose 5 is about 27.8 mm up, not 8", out)
-        self.assertIn("7.6 mm above the taught touch at E0", out)              # 8 really: this run stepped 0.83 mm
+        self.assertIn("The 34 mm gap at E0 means pose 5 is about 28 mm up, not 8", out)
+        self.assertIn("8.0 mm above the taught touch at E0", out)
         self.assertAlmostEqual(b.saved["lift_mm"], 28.0, delta=1.0)
         b.answers = {"Save the corrected": "y"}                # no gap this time: the scale is known now
         for _ in range(3):                                     # in real mm now, each run corrects what is left
@@ -532,7 +532,7 @@ class Check(unittest.TestCase):
     def test_an_impossible_gap_is_ignored(self):
         b = Bench(answers={"gap between the pad": "340"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("The 340 mm gap at E0 would put pose 5 225 mm up, which can't be right, so I ignored it", out)
+        self.assertIn("The 340 mm gap at E0 would put pose 5 224 mm up, which can't be right, so I ignored it", out)
         self.assertIsNone(b.saved)
 
     def test_a_steady_offset_is_not_called_contact(self):
@@ -559,10 +559,14 @@ class Check(unittest.TestCase):
         self.assertIn("on the way across to the waiting pose over E2", out)
         self.assertEqual(sum(f > collect.F_GUARD for u, v, h, f in b.rig.trace if u > 0.6), 1)   # stopped at the first
 
-    def test_a_slightly_sticky_contact_still_finds_the_surface(self):
-        b = Bench(surface=lambda u, v: 6.5, stick=(0.05, 1.2))  # stays loaded until the pad rises 1.2 mm clear
+    def test_touches_the_probe_once_per_point(self):
+        b = Bench(surface=lambda u, v: 6.5, stiffness=0.4, stick=(0.05, 1.2))
         out = b.run(*CHECK, "--auto", "--clear", "12", "--up", "1")
-        self.assertIn("E0: 0.00 N at the waiting pose, surface 6.4 mm above the taught touch", out)   # 6.9 before
+        touching = [f > collect.F_TOUCH for u, v, h, f in b.rig.trace]
+        self.assertEqual(sum(1 for was, now in zip([False] + touching, touching) if now and not was), 5)
+        self.assertIn("E0: 0.00 N at the waiting pose, surface 6.6 mm above the taught touch", out)
+        downs = [m for m in b.arm.moves if m[0] == "send"]
+        self.assertGreater(len(downs), 20)                     # the way down is one run of small sends, no stops
 
     def test_a_sagging_arm_is_measured_and_allowed_for(self):
         b = Bench(sag=6.0, answers={"Save the corrected": "y"})                # taught at the surface, sags 6 mm when on
@@ -764,7 +768,7 @@ class Adjust(unittest.TestCase):
         self.assertEqual(b.saved["contact"]["heights"], [0.0] * 4)                    # the corners moved onto it
         b = Bench(surface=lambda u, v: 6.0, answers={"Save the corrected": "n"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("adjust --straight --contact 5.92,5.92,5.92,5.92", out)
+        self.assertIn("adjust --straight --contact 5.88,5.88,5.88,5.88", out)
         self.assertIsNone(b.saved)
 
     def test_refusals(self):
