@@ -30,7 +30,8 @@ T_RIM, T_MEM = 4.5, 2.5            # gel thickness on the rim / on the membrane
 CELL = 0.5                         # grid size
 RHO = 50.0                         # gel resistivity in ohm metres. My guess until I measure it with jf_common.py --watch
 RS = 10e3                          # series resistor on each drive pin
-VCC, ADC_BITS, NAVG = 5.0, 14, 2
+VCC, ADC_BITS = 5.0, 14
+NAVG = 4                           # matches jelly_readout.ino since 11 Dec (was 2)
 GAUGE = 1.5                        # resistance change per unit stretch (Hardman et al. 2022)
 
 ELECTRODES = [(-BOLT_X, -BOLT_Y), (0, -BOLT_Y), (BOLT_X, -BOLT_Y), (BOLT_X, 0),
@@ -104,7 +105,7 @@ def scar(X, Y, factor):
     return np.where(line, factor, 1.0)
 
 
-def to_counts(d, rng, noise=2.0):
+def to_counts(d, rng, noise=20 * (NAVG / 2) ** 0.5):   # measured on F01, 11 Dec: about 20 counts at NAVG 2
     c = d / VCC * 2 ** ADC_BITS * NAVG
     return np.round(c + rng.normal(0, noise, c.shape))
 
