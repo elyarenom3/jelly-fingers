@@ -53,7 +53,8 @@ $fn = 48;
 
 core_h = rim_h + mesa_h - mem_t;   // height of the plug core above the plate (3.5 with defaults)
 
-// Electrode order E0..E7, clockwise seen from the gel side. The firmware and Python use the same order.
+// Electrode order E0..E7, counterclockwise seen from the gel side (x along the jaw, y across, as below), so
+// clockwise seen from the back as the carrier sits gel down on the arm. The firmware and Python use the same order.
 function bolts() = [[-bolt_x,-bolt_y],[0,-bolt_y],[bolt_x,-bolt_y],[bolt_x,0],
                     [bolt_x,bolt_y],[0,bolt_y],[-bolt_x,bolt_y],[-bolt_x,0]];
 // small blind pits that key the gel onto the plate

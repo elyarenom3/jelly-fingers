@@ -336,15 +336,21 @@ def cmd_scale(a):
 # ----------------------------------------------------------------------------- presses by hand
 
 def show_hole(side, i, j):
-    """Text picture of the template seen from above, electrode E0 at the top left."""
+    """
+    Text picture of the template seen from above, on the cartridge lying gel up in the cradle: the E0 end on the
+    left and the row of bolts E0 E1 E2 at the bottom, as on my carriers (E0 to E7 run counterclockwise seen from
+    the gel side). The bolts are named on each side so I can check the picture against the cartridge.
+    """
     here = 0 if side == "A" else 1
+    print("             bolts E6  E5  E4")
     print("        E0 end" + " " * 13 + "E2 end")
-    for jj in range(3):
+    for jj in (2, 1, 0):
         cells = ["X" if (ii, jj) == (i, j) else ("o" if (ii + jj) % 2 == here else ".") for ii in range(4)]
         left, right = ("<<", "  ") if side == "A" else ("  ", ">>")
         mark = left if jj == 1 else "  "
         tail = right if jj == 1 else "  "
         print(f"     {mark} |  " + "    ".join(cells) + f"  | {tail}")
+    print("             bolts E0  E1  E2")
     print("     X = press here, o = other holes in this position, arrows = the notched end of the template")
 
 
@@ -420,11 +426,20 @@ def cmd_arm(a):
 LIFTED = ("LIFTED: straight up from the E0 corner, skin about 8 mm (a pencil) clear of the probe. Lift by the forearm, "
           "not by turning the gripper, so the pad stays level and the wrist does not turn")
 CORNERS = ("E0", "E2", "E6", "E4")
-CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), probe just touching the skin",
-                  "corner nearest E2 (u=1 v=0), along the window from E0, just touching",
-                  f"corner nearest E6 (u=0 v=1), across the window from E0, {WIN_W:g} mm sideways: turn the arm at the "
-                  f"base, just touching",
-                  "corner nearest E4 (u=1 v=1), diagonally opposite E0, just touching"]
+CARRIER = """\
+my carrier on the arm, seen from above, the arm's base at the bottom (gel face down):
+    E6 ●──────● E0    far end, away from the base
+       │      │
+       │      │ 28 mm
+       │      │
+    E4 ●──────● E2    near end, toward the base
+        14 mm"""
+CORNER_PROMPTS = ["corner nearest E0 (u=0 v=0), at the far end, away from the arm's base; probe just touching the skin",
+                  f"corner nearest E2 (u=1 v=0), {WIN_L:g} mm from E0 toward the arm's base (pull the arm in); "
+                  f"just touching",
+                  f"corner nearest E6 (u=0 v=1), beside E0 at the far end, {WIN_W:g} mm sideways (turn the arm at the "
+                  f"base); just touching",
+                  "corner nearest E4 (u=1 v=1), beside E2 at the near end, diagonally opposite E0; just touching"]
 
 
 def lift_tilt(lift):
@@ -471,6 +486,16 @@ def corner_problem(corners, spots):
         if abs(along - WIN_L) > 0.3 * WIN_L or abs(across - WIN_W) > 0.3 * WIN_W:
             msgs.append(f"The arm puts E0 to E2 at {along:.1f} mm (window {WIN_L:g}) and E0 to E6 at {across:.1f} mm "
                         f"(window {WIN_W:g}): the corners do not span the window.")
+        r = np.hypot(s[:, 0], s[:, 1])                         # distance from the base axis
+        inward = float((r[0] - r[1]) + (r[2] - r[3])) / 2      # how much nearer the base E2 and E4 are than E0 and E6
+        if inward < -0.5 * WIN_L:
+            msgs.append(f"E2 and E4 are {-inward:.0f} mm further from the arm's base than E0 and E6, but on my carriers "
+                        f"E0 and E6 are at the far end: the corners were taught the wrong way round. Start with E0 at "
+                        f"the far end.")
+        elif inward < 0.5 * WIN_L:
+            msgs.append(f"E2 and E4 should be about {WIN_L:g} mm nearer the arm's base than E0 and E6, but the arm puts "
+                        f"them {abs(inward):.0f} mm {'nearer' if inward >= 0 else 'further'}: pull the arm in from E0 to "
+                        f"E2 and from E6 to E4.")
     return " ".join(msgs) or None
 
 
@@ -531,6 +556,7 @@ def cmd_teach(a):
     if a.lift_only:
         corners, spots = [np.array(t) for t in c["touch"]], c.get("touch_xyz")
     else:
+        print(CARRIER)
         while True:
             corners, spots = [], []
             for nm in CORNER_PROMPTS:
