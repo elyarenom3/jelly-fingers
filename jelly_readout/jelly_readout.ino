@@ -19,7 +19,7 @@
 // Each number in a frame is (reading with pair driven a->b) minus (reading with pair driven b->a),
 // summed over NAVG samples.
 
-#define USE_BME280 0          // set to 1 after installing the "Adafruit BME280 Library"
+#define USE_BME280 1          // set to 1 after installing the "Adafruit BME280 Library"
 #define BME_ADDR 0x77         // SparkFun and Adafruit boards: 0x77.  Pimoroni: 0x76
 
 #if USE_BME280
