@@ -680,7 +680,8 @@ class Teach(unittest.TestCase):
         self.assertEqual(b.saved["lift_mm"], 8.0)
         self.assertEqual(len(b.saved["touch_xyz"]), 4)
         self.assertIn("the arm reports pose 5 8.0 mm above the E0 corner and 0.0 mm to the side", out)
-        self.assertIn("from the arm: E0 to E2 28.0 mm (window 28), E0 to E6 14.0 mm (window 14)", out)
+        self.assertIn("from the arm, roughly: E0 to E2 28.0 mm (window 28), E0 to E6 14.0 mm (window 14)", out)
+        self.assertIn("the gripper's angle against E0: E2 -4.0, E6 +0.0, E4 -4.0 degrees", out)
         self.assertIn("the corners turn the base by 3.0 degrees", out)
         self.assertIn("E6 ●──────● E0    jaw-tip end", out)                   # my carrier, shown before the corners
         self.assertIn("saved 5 poses", out)
@@ -712,12 +713,21 @@ class Teach(unittest.TestCase):
         self.assertEqual(sum("Teach the four corners again" in p for p in b.asked), 1)
         np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])
 
-    def test_a_corner_pushed_into_the_probe_shows_in_the_heights(self):
-        self.poses["nearest E2"] = self.corners[1] - 3.0 / 8.0 * np.array(self.truth["lift"])
+    def test_my_teach_on_11_dec_is_accepted(self):
+        mine = np.radians([[-50.0, 31.3, 139.0, -72.2, 91.1, 0], [-50.0, 35.1, 130.5, -72.2, 91.1, 0],
+                           [-52.0, 35.0, 140.8, -83.2, 91.1, 0], [-51.9, 34.7, 130.8, -69.7, 91.1, 0]])
+        spots = [[219.2, -261.4, 6.7], [236.0, -281.3, 13.0], [210.3, -269.5, 11.4], [225.5, -287.2, 6.7]]
+        self.assertIsNone(collect.corner_problem(mine, spots))
+        np.testing.assert_allclose(collect.gripper_angles(mine), [0, -4.7, -5.6, -2.3], atol=0.15)
+
+    def test_a_wrist_turned_far_between_corners_is_taught_again(self):
+        self.poses["nearest E6"] = [self.corners[2] + np.radians([0, 0, 0, -12, 0, 0]), self.corners[2]]
+        for key in ("nearest E0", "nearest E2", "nearest E4"):
+            self.poses[key] = [self.poses[key]] * 2
         b = Bench(c=dict(hx_zero=0.0, hx_per_n=100000.0), truth=self.truth)
         out = self.teach(b, self.poses)
-        self.assertIn("corner heights against E0: E2 -3.0, E6 +0.0, E4 +0.0 mm", out)
-        self.assertIn("A corner more than 1 mm above or below E0", out)
+        self.assertIn("The gripper points 12 degrees differently between corners (E6 -12 against E0)", out)
+        np.testing.assert_allclose(b.saved["touch"], [q.tolist() for q in self.corners])
 
     def test_corners_only_keeps_the_lift(self):
         c = synthetic_config()

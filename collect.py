@@ -62,6 +62,7 @@ SEARCH_MM = 10.0                 # check: how far below the taught touch it keep
 FLAT_MM = 0.3                    # check: corners further than this from the surface get moved onto it when saving
 BUMP_MM = 0.7                    # check: a point further than this from the fitted surface means it is not flat
 LIFT_MAX_MM = 60.0               # check: a gap that puts pose 5 higher than this was mistyped or mismeasured
+PITCH_DEG = 8.0                  # teach: corners where the gripper points more differently than this get taught again
 R_GUESS_MM = 270.0               # roughly how far the pad is from the base axis over the rig, when the arm gives no x, y
 GRID = [(i, j) for j in range(3) for i in range(4)]          # the 12 press points of the template
 
@@ -474,6 +475,16 @@ def base_turn(corners, spots):
     return float(np.degrees(b.max() - b.min())), float(np.degrees(WIN_W / reach_mm(spots)))
 
 
+def gripper_angles(corners):
+    """
+    How far the gripper points up or down at each corner compared with E0, in degrees. Shoulder, elbow and wrist
+    turn about parallel axes, so their sum is the gripper's angle, and with it the pad's.
+    """
+    q = np.asarray(corners, dtype=float)
+    a = np.degrees(q[:, 1] + q[:, 2] + q[:, 3])
+    return a - a[0]
+
+
 def corner_problem(corners, spots):
     """
     What is grossly wrong with four taught corners, in words, or None. The x, y, z the arm reports belong to a
@@ -482,6 +493,12 @@ def corner_problem(corners, spots):
     """
     span, need = base_turn(corners, spots)
     msgs = []
+    tilt = gripper_angles(corners)
+    if tilt.max() - tilt.min() > PITCH_DEG:
+        worst = int(np.argmax(np.abs(tilt)))
+        msgs.append(f"The gripper points {tilt.max() - tilt.min():.0f} degrees differently between corners ({CORNERS[worst]} "
+                    f"{tilt[worst]:+.0f} against E0), so the pad is tilted differently at each. Move the arm without "
+                    f"turning the wrist, so the gripper keeps the same angle at all four.")
     if span < 0.5 * need:
         msgs.append(f"The four corners differ by only {span:.1f} degrees at the base. The window is {WIN_W:g} mm wide, which "
                     f"at this reach takes about {need:.0f} degrees, so the corners across the window sit almost on top of "
@@ -505,15 +522,14 @@ def corner_problem(corners, spots):
 
 
 def corner_report(spots):
-    """Prints what the arm's x, y, z say about the four corners: how far apart, and how level."""
+    """
+    Prints how far apart the arm's x, y, z put the corners. They belong to a point on the gripper, not to the pad,
+    so they are a rough check only, and their heights say more about the gripper's tilt than the pad's: check
+    measures the real surface height at each point.
+    """
     s = np.asarray(spots, dtype=float)
     along, across = float(np.hypot(*(s[1] - s[0])[:2])), float(np.hypot(*(s[2] - s[0])[:2]))
-    dz = s[1:, 2] - s[0, 2]
-    print(f"from the arm: E0 to E2 {along:.1f} mm (window {WIN_L:g}), E0 to E6 {across:.1f} mm (window {WIN_W:g}), "
-          f"corner heights against E0: " + ", ".join(f"{n} {z:+.1f}" for n, z in zip(CORNERS[1:], dz)) + " mm")
-    if np.abs(dz).max() > 1.0:
-        print("A corner more than 1 mm above or below E0: the pad sits tilted on the jaw, or that corner was pushed into "
-              "the probe. check finds the surface and can correct the heights.")
+    print(f"from the arm, roughly: E0 to E2 {along:.1f} mm (window {WIN_L:g}), E0 to E6 {across:.1f} mm (window {WIN_W:g})")
 
 
 def lift_problem(lift, spots, top):
@@ -621,6 +637,8 @@ def cmd_teach(a):
         print("WARNING: one of these is close to zero. Two poses are the same. Run teach again and move the arm between prompts.")
     span, wide = base_turn(p, spots)
     print(f"the corners turn the base by {span:.1f} degrees; a {WIN_W:g} mm window needs about {wide:.0f}")
+    print("the gripper's angle against E0: " + ", ".join(f"{n} {x:+.1f}" for n, x in zip(CORNERS[1:], gripper_angles(p)[1:]))
+          + f" degrees (the same everywhere is best; up to {PITCH_DEG:g} apart is fine)")
     if spots and not a.lift_only:
         corner_report(spots)
     arm.close()
