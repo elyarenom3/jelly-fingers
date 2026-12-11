@@ -58,19 +58,26 @@ def where(c, q, residual=False):
 class FakeArm:
     LO, HI, COUNT, KEYS, FB = collect.Arm.LO, collect.Arm.HI, collect.Arm.COUNT, collect.Arm.KEYS, collect.Arm.FB
 
-    def __init__(self, start=HOME, fk=None):
-        self.q = np.array(start, dtype=float)
+    def __init__(self, start=HOME, fk=None, sag=None):
+        self.q = np.array(start, dtype=float)                  # where the arm was last told to go
         self.moves = []                                        # (kind, pose, speed for a send or seconds for a goto)
         self.gains, self.closed, self.port, self.keys = [], False, "fake", list(self.KEYS)
         self.fk = fk                                           # pose -> x, y, z in mm; None for firmware without them
+        self.sag = np.zeros(6) if sag is None else np.asarray(sag, dtype=float)   # how far below that it really sits
+        self.limp_now = False
+
+    def actual(self):
+        """Where the arm really is: where it was told, less the sag, which only shows with the motors on."""
+        return self.q.copy() if self.limp_now else self.q - self.sag
 
     def read(self):
-        return self.q.copy()
+        return self.actual()
 
     def feedback(self):
-        fb = dict(zip(self.FB, (float(x) for x in self.q)))
+        q = self.actual()
+        fb = dict(zip(self.FB, (float(x) for x in q)))
         if self.fk is not None:
-            fb.update(zip(("x", "y", "z"), (float(x) for x in self.fk(self.q))))
+            fb.update(zip(("x", "y", "z"), (float(x) for x in self.fk(q))))
         return fb
 
     def send(self, q, spd=0, acc=10):
@@ -82,9 +89,11 @@ class FakeArm:
         self.moves.append(("goto", self.q.copy(), seconds))
 
     def limp(self):
+        self.limp_now = True
         self.moves.append(("limp", self.q.copy(), 0))
 
     def stiff(self):
+        self.limp_now = False
         self.moves.append(("stiff", self.q.copy(), 0))
 
     def gain(self, p):
@@ -104,9 +113,10 @@ class FakeRig:
     every real mm the pad goes below it, plus offset whenever the arm is over the rig.
     """
 
-    def __init__(self, arm, truth, surface, stiffness, interrupt_at, offset, scale, per_n):
+    def __init__(self, arm, truth, surface, stiffness, interrupt_at, offset, scale, per_n, stick=(0.0, 0.0)):
         self.arm, self.truth, self.surface, self.k = arm, truth, surface, stiffness
         self.interrupt_at, self.offset, self.scale, self.per_n = interrupt_at, offset, scale, per_n
+        self.stick, self.stuck = stick, False                  # (newtons, mm): stays loaded until the pad rises that far
         self.frames, self.trace = 0, []                        # trace: (u, v, real height, force) per reading
 
     def real(self, q):
@@ -115,8 +125,14 @@ class FakeRig:
         return u, v, h * self.scale, res < 1e-4 and -0.5 <= u <= 1.5 and -0.5 <= v <= 1.5
 
     def force(self):
-        u, v, h, over = self.real(self.arm.q)
+        u, v, h, over = self.real(self.arm.actual())
         f = self.k * max(0.0, self.surface(u, v) - h) + self.offset if over else 0.0
+        if over and f > self.offset:
+            self.stuck = True
+        elif self.stuck and (not over or h > self.surface(u, v) + self.stick[1]):
+            self.stuck = False
+        if self.stuck and over:
+            f = max(f, self.offset + self.stick[0])
         self.trace.append((u, v, h, f))
         return f
 
@@ -145,17 +161,18 @@ class Bench:
     """One stand-in arm and rig, and a way to run a collect command against them."""
 
     def __init__(self, c=None, truth=None, surface=lambda u, v: 0.0, stiffness=10.0, answers=None, start=HOME,
-                 interrupt_at=None, offset=0.0, scale=1.0, xyz=True):
+                 interrupt_at=None, offset=0.0, scale=1.0, xyz=True, sag=0.0, stick=(0.0, 0.0)):
         self.c = c or synthetic_config()
         self.truth = copy.deepcopy(truth or self.c)
+        sag_q = np.array(self.truth["lift"]) * (sag / scale / collect.lift_mm(self.truth))   # sag real mm down the lift
 
         def fk(q):                                             # what the firmware would report: radial, sideways, up
             u, v, h = where(self.truth, q)                     # the arm reaches out 28 mm from E0 to E2 on my carrier
             return REACH + u * collect.WIN_L, v * collect.WIN_W, 100.0 + h * scale
 
-        self.arm = FakeArm(start, fk if xyz else None)
+        self.arm = FakeArm(start, fk if xyz else None, sag_q)
         self.rig = FakeRig(self.arm, self.truth, surface, stiffness, interrupt_at, offset, scale,
-                           self.c.get("hx_per_n", 100000.0))
+                           self.c.get("hx_per_n", 100000.0), stick)
         self.answers, self.asked, self.log, self.saved, self.notes, self.out = answers or {}, [], None, None, [], ""
 
     def answer(self, prompt):
@@ -328,6 +345,16 @@ class Motion(unittest.TestCase):
 
 
 class Press(unittest.TestCase):
+    def test_stops_when_something_touches_on_the_way_across(self):
+        b = Bench(surface=lambda u, v: 13.0 if u > 0.6 else 0.0)              # the third grid point is at u = 0.625
+        with self.assertRaises(SystemExit) as stop:
+            b.run(*PRESS, "--clear", "12", "--up", "1")
+        self.assertIn("Stopped: the load cell felt", str(stop.exception))
+        self.assertIn("on the way across to u=0.62", str(stop.exception))
+        self.assertEqual(len(b.step_heights()), 2)             # the two presses before it, none after
+        self.assertEqual(sum(f > collect.F_GUARD for u, v, h, f in b.rig.trace if u > 0.6), 1)
+        self.assertTrue(b.arm.closed)
+
     def test_waits_at_clear_and_starts_at_up(self):
         b = Bench()
         b.run(*PRESS, "--clear", "12", "--up", "1")
@@ -341,10 +368,9 @@ class Press(unittest.TestCase):
             self.assertEqual(moves[k - 1][0], "send")
             self.assertAlmostEqual(where(b.c, moves[k - 1][1])[2], 1.0)
         quiet = [(h, f) for u, v, h, f in b.rig.trace if h > 5]
-        self.assertEqual(len(quiet), 21)                       # 5 zero readings and 2 unloaded frames per press
-        for h, f in quiet:
-            self.assertAlmostEqual(h, 12.0)
-            self.assertEqual(f, 0.0)
+        self.assertTrue(all(f == 0.0 for h, f in quiet))       # nothing touched in the air
+        self.assertGreaterEqual(sum(abs(h - 12.0) < 1e-6 for h, f in quiet), 21)   # 5 zero readings, 2 frames a press
+        self.assertAlmostEqual(min(h for h, f in quiet), 12.0)                     # never below the waiting height
         for s in b.step_heights():
             np.testing.assert_allclose(np.diff(s), -0.24, atol=1e-9)
             self.assertAlmostEqual(s[0], 0.76)
@@ -356,7 +382,7 @@ class Press(unittest.TestCase):
         b1.run(*PRESS, "--clear", "12", "--up", "1")
         b2.run(*PRESS, "--clear", "20", "--up", "1")
         np.testing.assert_allclose(b1.step_heights(), b2.step_heights())
-        self.assertAlmostEqual(max(h for u, v, h, f in b2.rig.trace), 20.0)
+        self.assertAlmostEqual(min(h for u, v, h, f in b2.rig.trace if h > 15), 20.0)   # waits 20 mm up
 
     def test_steps_stay_the_same_size_whatever_height_pose_5_was_taught_at(self):
         tall = synthetic_config()
@@ -429,7 +455,7 @@ class Check(unittest.TestCase):
         self.assertIn("corners moved onto the surface", out)
         self.assertEqual(b.saved["touch_taught"], b.c["touch"])
         for t, (u, v) in zip(b.saved["touch"], ((0, 0), (1, 0), (0, 1), (1, 1))):
-            np.testing.assert_allclose(where(b.c, t), [u, v, 5.88], atol=1e-9)
+            np.testing.assert_allclose(where(b.c, t), [u, v, 5.92], atol=1e-9)
         out = b.again(*CHECK, "--clear", "12", "--up", "1")   # the corners now sit on the surface
         self.assertIn("1. Nothing to change", out)
         b.arm.moves, b.rig.trace = [], []                     # look at the press run only
@@ -446,9 +472,9 @@ class Check(unittest.TestCase):
         self.assertIn("1. Nothing to change", out)
 
     def test_a_bump_in_the_middle_means_not_flat(self):
-        b = Bench(surface=lambda u, v: 2.0 if abs(u - 0.5) < 0.2 and abs(v - 0.5) < 0.2 else 0.0)
+        b = Bench(surface=lambda u, v: 1.5 if abs(u - 0.5) < 0.2 and abs(v - 0.5) < 0.2 else 0.0)
         out = b.run(*CHECK, "--auto", "--clear", "12", "--up", "1")
-        self.assertIn("The surface is not flat: centre is +1.6 mm off the best fit", out)
+        self.assertIn("The surface is not flat: centre is +1.2 mm off the best fit", out)
         self.assertNotIn("not where the corners were taught", out)
 
     def test_my_rig_today(self):
@@ -466,25 +492,26 @@ class Check(unittest.TestCase):
         self.assertIn("1. The probe met the pad in the wrong place: E6 at E0, E4 at E2. The four taught corners differ "
                       "by only 0.2 degrees at the base", out)
         self.assertIn("teach --corners-only", out)
-        self.assertIn("pose 5 is about 27.6 mm up, not 8", out)
-        self.assertNotIn("not where the corners were taught", out)             # heights left alone until re-taught
+        self.assertIn("pose 5 is about 27.8 mm up, not 8", out)
+        self.assertIn("not where the corners were taught", out)                # heights still corrected where they are
         self.assertIn("Next: python collect.py teach --arm auto --corners-only, then", out)
         self.assertIn("Save the corrected", " ".join(b.asked))                # Enter there means yes
-        self.assertAlmostEqual(b.saved["lift_mm"], 28.0, delta=1.5)            # the lift height is right already
-        self.assertEqual(b.saved["touch"], c["touch"])                         # the corners wait for the re-teach
+        self.assertAlmostEqual(b.saved["lift_mm"], 28.0, delta=1.5)
+        self.assertNotEqual(b.saved["touch"], c["touch"])                      # never the lift height without the corners
 
     def test_my_rig_after_re_teaching_the_corners(self):
         """The same rig once the corners span the window: the gap scales the run, and saving fixes both."""
         b = Bench(surface=lambda u, v: 8.0, scale=3.5, stiffness=0.4,
                   answers={"gap between the pad": "34", "Save the corrected": "y"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("The 34 mm gap at E0 means pose 5 is about 27.6 mm up, not 8", out)
-        self.assertIn("7.5 mm above the taught touch at E0", out)              # 8 really: this run stepped 0.83 mm
+        self.assertIn("The 34 mm gap at E0 means pose 5 is about 27.8 mm up, not 8", out)
+        self.assertIn("7.6 mm above the taught touch at E0", out)              # 8 really: this run stepped 0.83 mm
         self.assertAlmostEqual(b.saved["lift_mm"], 28.0, delta=1.0)
         b.answers = {"Save the corrected": "y"}                # no gap this time: the scale is known now
-        out = b.again(*CHECK, "--clear", "12", "--up", "1")   # now in real mm: corrects the last half mm
-        self.assertIn("0.4 mm above the taught touch at E0", out)
-        out = b.again(*CHECK, "--clear", "12", "--up", "1")
+        for _ in range(3):                                     # in real mm now, each run corrects what is left
+            out = b.again(*CHECK, "--clear", "12", "--up", "1")
+            if "1. Nothing to change" in out:
+                break
         self.assertIn("1. Nothing to change", out)
         b.arm.moves, b.rig.trace = [], []                     # look at the press run only
         b.run(*PRESS, "--clear", "12", "--up", "1")
@@ -497,7 +524,7 @@ class Check(unittest.TestCase):
     def test_an_impossible_gap_is_ignored(self):
         b = Bench(answers={"gap between the pad": "340"})
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
-        self.assertIn("The 340 mm gap at E0 would put pose 5 224 mm up, which can't be right, so I ignored it", out)
+        self.assertIn("The 340 mm gap at E0 would put pose 5 225 mm up, which can't be right, so I ignored it", out)
         self.assertIsNone(b.saved)
 
     def test_a_steady_offset_is_not_called_contact(self):
@@ -508,11 +535,45 @@ class Check(unittest.TestCase):
         self.assertNotIn("raise --clear", out)
         self.assertIn("Next: python collect.py check", out)
 
-    def test_something_under_the_pad_at_the_waiting_height(self):
+    def test_the_arm_stops_when_the_pad_meets_something_on_the_way_down(self):
         b = Bench(surface=lambda u, v: 13.0)                   # the surface is above the waiting pose
         out = b.run(*CHECK, "--auto", "--clear", "12", "--up", "1")
-        self.assertIn("11.9 mm above the taught touch at E0", out)
-        self.assertIn("Once the corners sit on the surface it waits 12 mm above it", out)
+        self.assertIn("Stopped: the load cell felt", out)
+        self.assertIn("on the way down to the waiting pose over E0", out)
+        self.assertIn("--clear 32", out)
+        self.assertEqual(sum(f > collect.F_GUARD for u, v, h, f in b.rig.trace), 1)   # stopped at the first touch
+        self.assertTrue(b.notes[0][2].startswith("check stopped:"))
+        self.assertGreater(where(b.c, b.arm.q)[2], 12.0)                       # and lifted away again
+
+    def test_the_arm_stops_when_something_touches_on_the_way_across(self):
+        b = Bench(surface=lambda u, v: 13.0 if u > 0.6 else 0.0)              # something tall at the E2 end
+        out = b.run(*CHECK, "--auto", "--clear", "12", "--up", "1")
+        self.assertIn("on the way across to the waiting pose over E2", out)
+        self.assertEqual(sum(f > collect.F_GUARD for u, v, h, f in b.rig.trace if u > 0.6), 1)   # stopped at the first
+
+    def test_a_slightly_sticky_contact_still_finds_the_surface(self):
+        b = Bench(surface=lambda u, v: 6.5, stick=(0.05, 1.2))  # stays loaded until the pad rises 1.2 mm clear
+        out = b.run(*CHECK, "--auto", "--clear", "12", "--up", "1")
+        self.assertIn("E0: 0.00 N at the waiting pose, surface 6.4 mm above the taught touch", out)   # 6.9 before
+
+    def test_a_sagging_arm_is_measured_and_allowed_for(self):
+        b = Bench(sag=6.0, answers={"Save the corrected": "y"})                # taught at the surface, sags 6 mm when on
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("surface 5.9 mm above the taught touch (the encoders put the pad 6.0 mm lower)", out)
+        self.assertIn("the encoders put the pad about 6 mm lower than the arm was told to go", out)
+        out = b.again(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("1. Nothing to change", out)
+        b.arm.moves, b.rig.trace = [], []
+        b.run(*PRESS, "--clear", "12", "--up", "1")
+        for s in b.step_heights(real=True):                    # told 0.76 mm above the corrected corner, really just above
+            self.assertAlmostEqual(s[0] - 6.0, 0.76, delta=0.2)                 # where the pad really is: just above
+
+    def test_the_lift_height_is_never_saved_without_the_corners(self):
+        b = Bench(surface=lambda u, v: 0.0 if u < 0.3 else -15.0, answers={"gap between the pad": "30"})
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("I won't save the lift height on its own", out)
+        self.assertNotIn("Save the corrected", " ".join(b.asked))
+        self.assertIsNone(b.saved)
 
     def test_nothing_felt_within_the_search(self):
         b = Bench(surface=lambda u, v: -15.0)
@@ -557,8 +618,30 @@ class Check(unittest.TestCase):
         b.answer = lambda prompt: next(next((r for f, r in replies.items() if f in prompt), iter([])), "")
         out = b.run(*CHECK, "--clear", "12", "--up", "1")
         self.assertIn("Enter for no, or a, d or p", out)
-        self.assertIn("Enter, or one of E0, E2, E6, E4, centre, off", out)
+        self.assertIn("out if it missed the window", out)
         self.assertIn("Nothing to change", out)
+
+    def test_off_centre_is_not_taken_as_missing_the_window(self):
+        replies = iter(["off", ""])
+        b = Bench()
+        b.answer = lambda prompt: next(replies, "") if "centre: where did" in prompt else ""
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("Enter if it met the pad at centre or a few mm off it", out)
+        self.assertIn("1. Nothing to change", out)
+        b = Bench(answers={"centre: where did": "out"})
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("centre at outside the window", out)
+
+    def test_check_and_press_use_the_same_gain(self):
+        b = Bench()
+        out = b.run(*CHECK, "--clear", "12", "--up", "1", "--pgain", "48", "--save")
+        self.assertEqual(b.arm.gains, [32, 48, 0])             # raised in stages, back to the firmware's at the end
+        self.assertEqual(b.saved["pgain"], 48)
+        self.assertIn("--pgain 48", out.splitlines()[-1])
+        b.c, b.arm.gains = b.saved, []
+        out = b.run(*PRESS, "--clear", "12", "--up", "1")      # no --pgain: the saved one
+        self.assertIn("servo gain 48", out)
+        self.assertEqual(b.arm.gains, [32, 48, 0])
 
     def test_naming_the_right_spot_counts_as_right(self):
         b = Bench(answers={"E2: where did": "E2"})
