@@ -452,6 +452,16 @@ class Press(unittest.TestCase):
         self.assertEqual(sum(f > collect.F_GUARD for u, v, h, f in b.rig.trace if u > 0.6), 2)   # felt, then standing still
         self.assertTrue(b.arm.closed)
 
+    def test_comes_down_to_each_press_a_mm_at_a_time(self):
+        b = Bench()
+        b.run(*PRESS, "--clear", "42", "--up", "3")
+        hs = [b.rig.real(q)[2] for kind, q, x in b.arm.moves if kind == "send" and b.rig.real(q)[3]]
+        drops = [h0 - h1 for h0, h1 in zip(hs, hs[1:]) if h1 < h0 - 1e-9 and h0 <= 42.0 + 1e-9]   # below the waiting pose
+        self.assertEqual(len(drops), 3 * 39)                   # 39 mm down to each of three presses
+        self.assertLessEqual(max(drops), collect.DROP_MM + 1e-9)   # 5 mm jumps bounced stiff servos onto the dummy
+        for s in b.step_heights():
+            self.assertAlmostEqual(s[0], 2.76)                 # the steps still begin at --up
+
     def test_waits_at_clear_and_starts_at_up(self):
         b = Bench()
         b.run(*PRESS, "--clear", "12", "--up", "1")

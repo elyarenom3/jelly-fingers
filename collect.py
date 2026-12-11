@@ -53,6 +53,8 @@ LIFT_MM = 8.0                    # one lift raises the pad this far, straight up
 CLEAR_MM = 12.0                  # press: the pad waits this far above the probe between presses, unless --clear says otherwise
 UP_MM = 1.0                      # press: each press starts this far above the taught touch, unless --up says otherwise
 STEP_MM = 0.24                   # press: each step down, mm
+DROP_MM = 1.0                    # press: the drop from the waiting pose to each press start comes down this far at a time;
+                                 # with stiff servos (--pgain 48) 5 mm jumps from 42 mm up bounced the pad onto the dummy
 HOVER_MM = 40.0                  # the first move of a run arrives this far above the waiting pose, if the joints allow it
 PARK_MM = 50.0                   # a run ends with the pad at least this far above E0: the next run's first move, made
                                  # before the arm's sag is learned again, drops by that sag and must not reach the probe
@@ -927,7 +929,8 @@ def cmd_press(a):
             for _ in range(2):                                 # two unloaded frames per press
                 _, raw = dev.frame()
                 log.row(raw, t=time.time(), step=0, force_n=0.0, **meta)
-            glide(arm, start, seconds=0.3 + 0.03 * (clear - up), steps=8, settle=False)   # down to the start, together
+            glide(arm, start, seconds=0.3 + 0.03 * (clear - up), steps=max(8, int(np.ceil((clear - up) / DROP_MM))),
+                  settle=False)                                # down to the start, together, DROP_MM at a time
             kept = []
 
             def keep(step, f, raw, meta=meta):
