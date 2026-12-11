@@ -1270,8 +1270,15 @@ def cmd_check(a):
         if "lift_mm" in new:
             c["lift_mm"] = new["lift_mm"]
             saved.append(f"lift_mm {new['lift_mm']:g}")
+        heights = fit_surface(pts)[0]
+        if heights is not None:                                # where the probe meets the pad, for adjust --straight
+            c["contact"] = dict(lift=c["lift"], lift_mm=g["lift_mm"],
+                                heights=[0.0] * 4 if "corners" in new else heights)
         cfg_save(c)
         print(f"saved to {CFG}: " + ", ".join(saved))
+    elif fit_surface(pts)[0] is not None:
+        print("where the probe met the pad, should I straighten the lift: python collect.py adjust --straight --contact "
+              + ",".join(f"{h:.2f}" for h in fit_surface(pts)[0]))
     surf = " ".join(f"{p['name']} " + (f"{k * p['surface']:+.1f}" if p["surface"] is not None else "none") for p in pts)
     st = [p["stiff"] / k for p in pts if p["stiff"]]
     flags = [f"{p['name']} landed at {p['landed']}" for p in pts if p["landed"]]
@@ -1299,7 +1306,25 @@ def cmd_check(a):
         print("Ready: " + run.format("press") + f" --stage {a.stage} --n 600 " + opts)
 
 
-KEPT = ("touch", "lift", "lift_mm", "touch_xyz", "touch_taught")
+KEPT = ("touch", "lift", "lift_mm", "touch_xyz", "touch_taught", "contact")
+
+
+def contact_heights(a, c):
+    """
+    How far above each corner (E0, E2, E6, E4) the probe meets the pad, in mm along the current lift: --contact, or
+    what check --save recorded for this lift. Straightening the lift has to pivot there, or presses land elsewhere.
+    """
+    if a.contact is not None:
+        h = [float(x) for x in a.contact.split(",")]
+        if len(h) != 4:
+            raise SystemExit("--contact takes four numbers, for E0,E2,E6,E4, for example --contact 5.9,4.9,5.9,6.9")
+        return h
+    rec = c.get("contact")
+    if rec and np.allclose(rec["lift"], c["lift"]):
+        return [h * lift_mm(c) / rec["lift_mm"] for h in rec["heights"]]
+    raise SystemExit("I don't know where the probe meets the pad along this lift. Straightening the lift turns about "
+                     "that point, so a wrong guess moves where every press lands. Run check first and save at the end, "
+                     "or give --contact with the four numbers check printed.")
 
 
 def cmd_adjust(a):
@@ -1339,10 +1364,16 @@ def cmd_adjust(a):
         lift = np.array(c["lift"])
         if lift_problem(lift):
             raise SystemExit(lift_problem(lift))
+        heights = contact_heights(a, c)
+        t = np.array(c["touch"]) + np.array([mm(c, h) for h in heights])   # onto where the probe meets the pad
+        c["touch"] = t.tolist()
         print(straighten_words(lift))
         c["lift"] = straight_lift(lift).tolist()
-        c.pop("lift_mm", None)                             # a different lift, so its height is not known any more
-        done.append("the lift straightened; its height is unknown until the next check measures it from the gap")
+        for k in ("lift_mm", "contact", "touch_xyz"):      # a different lift: its height is not known any more
+            c.pop(k, None)
+        done.append("the corners moved up to where the probe meets the pad ("
+                    + ", ".join(f"{n} {h:+.1f}" for n, h in zip(CORNERS, heights)) + " mm along the old lift) and the "
+                    "lift straightened about them; its height is unknown until the next check measures it from the gap")
     c["before_adjust"] = before
     cfg_save(c)
     print(f"saved to {CFG}: " + "; ".join(done) + ". 'python collect.py adjust --undo' puts the previous poses back.")
@@ -1350,8 +1381,7 @@ def cmd_adjust(a):
     print(f"the corners turn the base by {span:.1f} degrees; the gripper's angle against E0: "
           + ", ".join(f"{n} {x:+.1f}" for n, x in zip(CORNERS[1:], gripper_angles(c["touch"])[1:])) + " degrees")
     if a.straight or "lift_mm" not in c:
-        print("Next: run check and give the gap between the pad and the probe tip at E0. The surface was well above the "
-              "corners last time, so start high, for example --clear 30, and save at the end.")
+        print("Next: run check, give the gap between the pad and the probe tip at E0, and save at the end.")
 
 
 def cmd_drift(a):
@@ -1492,6 +1522,8 @@ def parser():
         p.add_argument("--along", type=float, default=0.0, help="adjust: move E2 and E4 this many mm further from E0 and E6")
         p.add_argument("--straight", action="store_true", help="adjust: straighten the lift so the gripper keeps its angle")
         p.add_argument("--undo", action="store_true", help="adjust: put back the poses from before the last adjust")
+        p.add_argument("--contact", help="adjust: with --straight, where the probe meets the pad above E0,E2,E6,E4, in mm "
+                                         "along the lift, as check prints it (check --save records it instead)")
         p.add_argument("--corners-only", action="store_true", help="teach: keep the lifted pose, teach only the four corners again")
         p.add_argument("--save", action="store_true",
                        help="check: store --clear, --up and the measured lift height in jelly_config.json as the defaults")

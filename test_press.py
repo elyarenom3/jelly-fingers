@@ -730,23 +730,49 @@ class Adjust(unittest.TestCase):
         np.testing.assert_allclose(where(b.c, b.saved["touch"][1]), [1 - 1 / 28, 0, 0], atol=1e-9)
         np.testing.assert_allclose(where(b.c, b.saved["touch"][3]), [1 - 1 / 28, 1, 0], atol=1e-9)
 
-    def test_straight_and_undo(self):
+    def test_straight_pivots_where_the_probe_meets_the_pad_and_undo(self):
         c = synthetic_config()
-        c["lift"], c["lift_mm"] = np.radians([0.9, -4.4, -1.8, -1.0, -1.4, 0]).tolist(), 37.9   # my lift on 11 Dec
+        c["lift"] = np.radians([0.9, -4.4, -1.8, -1.0, -1.4, 0]).tolist()             # my lift on 11 Dec
         b = Bench(c=c)
-        out = b.run("adjust", "--straight", "--across", "2")
+        out = b.run("adjust", "--straight", "--across", "2", "--contact", "5.88,4.87,5.88,6.87")
         self.assertIn("turns the gripper's angle by -7.2 degrees, the base by +0.9 and the roll by -1.4", out)
         np.testing.assert_allclose(np.degrees(b.saved["lift"]), [0, -4.4, -1.8, 6.2, 0, 0], atol=1e-9)
+        old = np.array(c["lift"]) / 8.0                        # one mm along the old lift
+        t0 = np.array(c["touch"])
+        np.testing.assert_allclose(b.saved["touch"][0], t0[0] + 5.88 * old)          # E0: where the probe met it
+        np.testing.assert_allclose(b.saved["touch"][1], t0[1] + 4.87 * old)          # E2 likewise, nothing else
+        np.testing.assert_allclose(b.saved["touch"][2], t0[2] + 2 / 14 * (t0[2] - t0[0]) + 5.88 * old)
         self.assertNotIn("lift_mm", b.saved)
-        self.assertIn("--clear 30", out)
         b.c = b.saved
         b.run("adjust", "--undo")
-        self.assertEqual((b.saved["touch"], b.saved["lift"], b.saved["lift_mm"]), (c["touch"], c["lift"], 37.9))
+        self.assertEqual((b.saved["touch"], b.saved["lift"]), (c["touch"], c["lift"]))
         self.assertNotIn("before_adjust", b.saved)
+
+    def test_straight_uses_what_check_saved(self):
+        c = synthetic_config()
+        c["lift"] = np.radians([0.9, -4.4, -1.8, -1.0, -1.4, 0]).tolist()
+        c["contact"] = dict(lift=c["lift"], lift_mm=8.0, heights=[2.0, 2.0, 2.0, 2.0])
+        c["lift_mm"] = 16.0                                    # saved since: the same joints are now 16 mm
+        b = Bench(c=c)
+        b.run("adjust", "--straight")
+        np.testing.assert_allclose(b.saved["touch"][0], np.array(c["touch"][0]) + 2.0 / 8.0 * np.array(c["lift"]))
+        self.assertNotIn("contact", b.saved)
+
+    def test_check_records_or_prints_where_the_probe_met_the_pad(self):
+        b = Bench(surface=lambda u, v: 6.0, answers={"Save the corrected": "y"})
+        b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertEqual(b.saved["contact"]["heights"], [0.0] * 4)                    # the corners moved onto it
+        b = Bench(surface=lambda u, v: 6.0, answers={"Save the corrected": "n"})
+        out = b.run(*CHECK, "--clear", "12", "--up", "1")
+        self.assertIn("adjust --straight --contact 5.92,5.92,5.92,5.92", out)
+        self.assertIsNone(b.saved)
 
     def test_refusals(self):
         for argv, c in ((["adjust"], synthetic_config()), (["adjust", "--undo"], synthetic_config()),
-                        (["adjust", "--straight"], dict(synthetic_config(), lift=[0, 0.005, 0, 0.2, 0, 0]))):
+                        (["adjust", "--straight"], synthetic_config()),                  # nothing says where the probe meets
+                        (["adjust", "--straight", "--contact", "1,2,3"], synthetic_config()),
+                        (["adjust", "--straight", "--contact", "0,0,0,0"],
+                         dict(synthetic_config(), lift=[0, 0.005, 0, 0.2, 0, 0]))):
             with self.assertRaises(SystemExit):
                 Bench(c=c).run(*argv)
 
