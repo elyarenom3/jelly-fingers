@@ -4,7 +4,7 @@ arm_radio_off.py  -  switches off the RoArm-M3-S's Wi-Fi hotspot, which transmit
 
 Arm switched on, its USB cable plugged in, no other script using the arm. From the jelly folder:
     python arm_radio_off.py --arm auto           (or give the arm's port instead of auto)
-Then check your phone's Wi-Fi list: the RoArm hotspot should vanish within a minute. If it's still
+Then I check my phone's Wi-Fi list: the RoArm hotspot should vanish within a minute. If it's still
 there, switch the arm off and on again (hold the forearm first). From then on it starts with Wi-Fi off.
 The Waveshare web app stops working while the hotspot is off. To bring it back:
     python arm_radio_off.py --arm auto --undo
@@ -12,7 +12,7 @@ The Waveshare web app stops working while the hotspot is off. To bring it back:
 Commands sent (Waveshare RoArm JSON command set):
     {"T":401,"cmd":0}   Wi-Fi off at start-up, kept after power-off   (--undo sends cmd 1: hotspot on)
     {"T":408}           Wi-Fi off now
-    {"T":405}           report the Wi-Fi settings, so you can check
+    {"T":405}           report the Wi-Fi settings, so I can check
 """
 import argparse
 import json
@@ -77,7 +77,7 @@ def main():
     if a.undo:
         print("Done. Switch the arm off and on again: the hotspot comes back.")
     else:
-        print("Done. Check your phone's Wi-Fi list: the RoArm hotspot should vanish within a minute.")
+        print("Done. Check the phone's Wi-Fi list: the RoArm hotspot should vanish within a minute.")
         print("If it's still there, switch the arm off and on again. It now starts up with Wi-Fi off.")
 
 

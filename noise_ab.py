@@ -64,7 +64,7 @@ def main():
     with open(LOG, newline="") as fh:
         rows = list(csv.DictReader(fh))
     best = min(float(r["noise"]) for r in rows)
-    print(f"\nAll runs in {LOG} (lower is quieter; 1.0 = your quietest run):")
+    print(f"\nAll runs in {LOG} (lower is quieter; 1.0 = the quietest run):")
     print(f"  {'when':13s} {'label':32s} {'noise':>6s} {'x quietest':>11s}")
     for r in rows:
         print(f"  {r['date']:13s} {r['label'][:32]:32s} {float(r['noise']):6.1f} {float(r['noise']) / best:11.1f}")
