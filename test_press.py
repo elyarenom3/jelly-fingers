@@ -95,6 +95,7 @@ class FakeArm(collect.Arm):
     def __init__(self, start=HOME, fk=None, sag=None, hidden=None, lag=None):
         self.q = np.array(start, dtype=float)                  # where the servos are told to be
         self.moves = []                                        # (kind, pose as planned, speed for a send or seconds for a goto)
+        self.gotos = []                                        # (pose as planned, seconds, fix, learn) for every goto
         self.gains, self.closed, self.port, self.keys = [], False, "fake", list(self.KEYS)
         self.fk = fk                                           # pose -> x, y, z in mm; None for firmware without them
         self.sag = np.zeros(6) if sag is None else np.asarray(sag, dtype=float)
@@ -138,7 +139,8 @@ class FakeArm(collect.Arm):
 
     def goto(self, q, seconds=1.0, fix=3, learn=False):
         self.moves.append(("goto", np.clip(np.asarray(q, dtype=float), self.LO, self.HI), seconds))
-        self.settling = True                                   # it waits until the arm has caught up
+        self.gotos.append((self.moves[-1][1], seconds, fix, learn))
+        self.settling = True                                  # it waits until the arm has caught up
         try:
             super().goto(q, seconds, fix, learn)
         finally:
@@ -170,14 +172,17 @@ class FakeRig:
     The load cell and the electrodes. truth is the real geometry, scale the real mm in one of its mm, and
     surface(u, v) the real height of the probe tip in mm above truth's touch. The force is stiffness newtons for
     every real mm the pad goes below it, plus offset whenever the arm is over the rig, plus jolt(n) on the n-th
-    reading, for a load cell that jumps now and then while the arm moves.
+    reading, for a load cell that jumps now and then while the arm moves. shake (newtons, mm) adds its newtons to
+    the first reading after the pad went up or down more than its mm in one move, as when my arm caught up at once.
     """
 
-    def __init__(self, arm, truth, surface, stiffness, interrupt_at, offset, scale, per_n, stick=(0.0, 0.0), jolt=None):
+    def __init__(self, arm, truth, surface, stiffness, interrupt_at, offset, scale, per_n, stick=(0.0, 0.0), jolt=None,
+                 shake=(0.0, 0.0)):
         self.arm, self.truth, self.surface, self.k = arm, truth, surface, stiffness
         self.interrupt_at, self.offset, self.scale, self.per_n = interrupt_at, offset, scale, per_n
         self.stick, self.stuck = stick, False                  # (newtons, mm): stays loaded until the pad rises that far
         self.jolt, self.readings = jolt, 0
+        self.shake, self.seen = shake, 0                       # seen: how much of the arm's path the last reading followed
         self.frames, self.trace = 0, []                        # trace: (u, v, real height, force) per reading
 
     def real(self, q):
@@ -200,6 +205,11 @@ class FakeRig:
     def load_raw(self):
         self.readings += 1
         jolt = self.jolt(self.readings) if self.jolt else 0.0
+        if self.shake[0]:
+            hs = [self.real(q) for q in self.arm.path[max(self.seen - 1, 0):]]   # from where the last reading was
+            if any(a[3] and b[3] and abs(b[2] - a[2]) > self.shake[1] for a, b in zip(hs, hs[1:])):
+                jolt += self.shake[0]
+            self.seen = len(self.arm.path)
         return -473338.5 + (self.force() + jolt) * self.per_n  # any zero offset; check and press measure their own
 
     def frame(self, quick=False):
@@ -225,7 +235,7 @@ class Bench:
 
     def __init__(self, c=None, truth=None, surface=lambda u, v: 0.0, stiffness=10.0, answers=None, start=HOME,
                  interrupt_at=None, offset=0.0, scale=1.0, xyz=True, sag=0.0, hidden=0.0, stick=(0.0, 0.0), jolt=None,
-                 lag=0.0):
+                 lag=0.0, shake=(0.0, 0.0)):
         self.c = c or synthetic_config()
         self.truth = copy.deepcopy(truth or self.c)
         per_mm = np.array(self.truth["lift"]) / scale / collect.lift_mm(self.truth)   # one real mm up the lift
@@ -236,7 +246,7 @@ class Bench:
 
         self.arm = FakeArm(start, fk if xyz else None, sag * per_mm, hidden * per_mm, lag * per_mm)
         self.rig = FakeRig(self.arm, self.truth, surface, stiffness, interrupt_at, offset, scale,
-                           self.c.get("hx_per_n", 100000.0), stick, jolt)
+                           self.c.get("hx_per_n", 100000.0), stick, jolt, shake)
         self.answers, self.asked, self.log, self.saved, self.notes, self.out = answers or {}, [], None, None, [], ""
 
     def answer(self, prompt):
@@ -470,7 +480,8 @@ class Press(unittest.TestCase):
     def test_comes_down_to_each_press_a_mm_at_a_time(self):
         b = Bench()
         b.run(*PRESS, "--clear", "42", "--up", "3")
-        hs = [b.rig.real(q)[2] for kind, q, x in b.arm.moves if kind == "send" and b.rig.real(q)[3]]
+        hs = [b.rig.real(q)[2] for kind, q, x in b.arm.moves                  # the sends, and the drop's nudged last
+              if (kind == "send" or (kind == "goto" and x == 0.3)) and b.rig.real(q)[3]]   # steps
         drops = [h0 - h1 for h0, h1 in zip(hs, hs[1:]) if h1 < h0 - 1e-9 and h0 <= 42.0 + 1e-9]   # below the waiting pose
         self.assertEqual(len(drops), 3 * 39)                   # 39 mm down to each of three presses
         self.assertLessEqual(max(drops), collect.DROP_MM + 1e-9)   # 5 mm jumps bounced stiff servos onto the dummy
@@ -492,20 +503,110 @@ class Press(unittest.TestCase):
         self.assertEqual(len(firsts), 3)
         self.assertTrue(all(f < 0.5 for f in firsts.values()), firsts)
 
+    def test_the_drop_catches_up_on_its_first_watched_step(self):
+        """
+        Told where to go and left alone, my arm stopped up to 11 mm above a press's start on 12 Dec (gain 48), and the
+        first press step's nudge made all of that up in one lurch that hit the pad. The drop's watched steps are
+        nudged until the encoders agree, so the catch-up comes at the first of them, well above the pad.
+        """
+        b = Bench(lag=2.5, shake=(0.15, 2.0))                  # 2.5 mm behind; a jump over 2 mm jolts the next reading
+        out = b.run(*PRESS, "--clear", "12", "--up", "1")
+        self.assertEqual([r["step"] for r in b.log.rows if r["step"] > 0], [5, 5, 5])   # 0.76 to 0.04 mm up is air
+        lurches = []                                           # down by more than 2 mm at once, below the waiting pose
+        for p, q in zip(b.arm.path, b.arm.path[1:]):
+            (_, _, h0, over0), (_, _, h1, over1) = b.rig.real(p), b.rig.real(q)
+            if over0 and over1 and h0 - h1 > 2.0 and h1 < 12.0 - 1e-6:
+                lurches.append(h1)
+        np.testing.assert_allclose(lurches, [6.0] * 3)         # each at the first watched step, 5 mm above the start
+        self.assertIn("The load cell jumped 3 times while the arm moved, up to 0.15 N", out)   # read there, gone a
+        self.assertNotIn("the load cell read up to", out)      # moment later, and nothing at the starts
+        self.assertNotIn("felt the pad", out)
+
+    def test_a_pad_above_the_start_is_felt_on_the_way_down_though_the_arm_trails(self):
+        b = Bench(lag=2.5, surface=lambda u, v: 1.8, stiffness=1.0)   # 0.8 mm above the start, and the arm 2.5 mm
+        out = b.run(*PRESS, "--clear", "12", "--up", "1")            # behind on the sends of the drop
+        self.assertEqual(out.count("(felt the pad on the way down, 1 to 2 mm up)"), 3)
+        self.assertIn("3 of 3 presses felt the pad on the way down, up to 2 mm above the taught touch", out)
+        self.assertIn("The surface sits higher than the corners say. Run check and save before the next run.", out)
+        self.assertNotIn("felt the pad at its start", out)
+        for s in b.step_heights(real=True):                    # each press starts above the pad ...
+            self.assertAlmostEqual(s[0], 2.76)
+        firsts = {}
+        for r in b.log.rows:                                   # ... and records it coming on
+            if r["step"] > 0:
+                firsts.setdefault(r["press"], r["force_n"])
+        self.assertEqual(len(firsts), 3)
+        self.assertTrue(all(f < 0.3 for f in firsts.values()), firsts)
+
+    def test_a_touch_at_the_start_is_lifted_off_with_nudged_moves(self):
+        """
+        Rising by plain sends at u=0.38 v=0.8 on 12 Dec, my arm's shoulder stayed put while the wrist followed, and the
+        pad pressed harder. Each rise after a touch at the start is a goto nudged until the encoders agree, for as long
+        as the start still feels the pad, and the press begins where it no longer does.
+        """
+        b = Bench(surface=lambda u, v: 3.4, stiffness=1.0)    # 2.4 mm above the start
+        real = collect.watch_down
+
+        def blind(arm, dev, c, t, top, bottom, zero):          # a drop whose readings all came too soon to feel it
+            return real(arm, argparse.Namespace(load_raw=lambda: zero), c, t, top, bottom, zero)
+
+        with mock.patch.object(collect, "watch_down", blind):
+            out = b.run(*PRESS, "--clear", "12", "--up", "1")
+        self.assertEqual(out.count("(felt the pad at its start, 1 mm up at 2.40 N and 3 mm up at 0.40 N, once the arm "
+                                   "stood still there, and pressed from 5 mm up)"), 3)
+        self.assertIn("3 of 3 presses felt the pad only once the arm stood still at their start, as high as 3 mm above "
+                      "the taught touch, and pressed from higher up instead.", out)
+        rises = [(round(where(b.c, q)[2], 6), fix) for q, s, fix, learn in b.arm.gotos if s == 0.5 and not learn]
+        self.assertEqual(rises, [(3.0, 3), (5.0, 3)] * 3)
+        moves = b.arm.moves
+        first = [k for k, m in enumerate(moves) if m[0] == "goto" and m[2] == 0.15
+                 and not (moves[k - 1][0] == "goto" and moves[k - 1][2] == 0.15)]
+        for k in first:                                        # the drop's last step and two rises, no plain sends
+            self.assertEqual([(m[0], m[2]) for m in moves[k - 3:k]], [("goto", 0.3), ("goto", 0.5), ("goto", 0.5)])
+        for s in b.step_heights(real=True):                    # and the press begins from 5 mm up
+            self.assertAlmostEqual(s[0], 4.76)
+
+    def test_a_press_that_starts_higher_still_reaches_the_force_limit(self):
+        """
+        In dryrun13 (12 Dec) two presses felt the pad on the way down, started 4 and 9 mm higher, and ran out of steps
+        at 0.54 N and 0.14 N. A press that starts higher gets the steps to come down as deep as one from --up, no deeper.
+        """
+        b = Bench(surface=lambda u, v: 2.5, stiffness=0.5)     # felt 2 mm up on the way down, so pressed from 4 mm up
+        out = b.run(*PRESS, "--clear", "12", "--up", "1", "--max-steps", "10")
+        self.assertEqual(out.count("(felt the pad on the way down, 2 to 3 mm up)"), 3)
+        for s in b.step_heights():
+            self.assertAlmostEqual(s[0], 3.76)
+            self.assertGreater(len(s), 10)                     # more than --max-steps
+        peaks = {}
+        for r in b.log.rows:
+            peaks[r["press"]] = max(peaks.get(r["press"], 0.0), r["force_n"])
+        self.assertEqual(len(peaks), 3)
+        self.assertTrue(all(p > 0.8 for p in peaks.values()), peaks)   # every press reached the 1 N limit
+        soft = Bench(surface=lambda u, v: 2.5, stiffness=0.05)  # one that never gets there stops no deeper than a
+        soft.run(*PRESS, "--clear", "12", "--up", "1", "--max-steps", "10")   # press from --up would
+        for s in soft.step_heights():
+            self.assertAlmostEqual(s[0], 3.76)
+            self.assertGreaterEqual(min(s), 1.0 - 10 * 0.24 - 1e-9)
+            self.assertLess(min(s), 1.0 - 9 * 0.24)
+
     def test_waits_at_clear_and_starts_at_up(self):
         b = Bench()
         b.run(*PRESS, "--clear", "12", "--up", "1")
         self.assertIn("waiting 12 mm above the probe", b.out)
         self.assertIn("steps down 0.24 mm at a time", b.out)
-        self.assertIn("the last 6 mm of each drop read the load cell", b.out)
+        self.assertIn("the last 6 mm of each drop step down in moves nudged until the encoders agree, reading the load "
+                      "cell after each", b.out)
         self.assertNotIn("felt the pad", b.out)                # the pad is where the corners say
         moves = b.arm.moves
         first = [k for k, m in enumerate(moves) if m[0] == "goto" and m[2] == 0.15
                  and not (moves[k - 1][0] == "goto" and moves[k - 1][2] == 0.15)]
         self.assertEqual(len(first), 3)
-        for k in first:                                        # the glide down ends 1 mm up, then the steps begin
-            self.assertEqual(moves[k - 1][0], "send")
-            self.assertAlmostEqual(where(b.c, moves[k - 1][1])[2], 1.0)
+        for k in first:                                        # sends down to 7 mm up, then nudged steps down to
+            self.assertEqual(moves[k - 7][0], "send")          # 1 mm up, then the steps begin with the arm unmoved
+            self.assertAlmostEqual(where(b.c, moves[k - 7][1])[2], 7.0)
+            self.assertEqual([(m[0], m[2]) for m in moves[k - 6:k]], [("goto", 0.3)] * 6)
+            np.testing.assert_allclose([where(b.c, m[1])[2] for m in moves[k - 6:k]], [6, 5, 4, 3, 2, 1], atol=1e-9)
+        self.assertEqual({fix for q, s, fix, learn in b.arm.gotos if s == 0.3}, {3})
         quiet = [(h, f) for u, v, h, f in b.rig.trace if h > 1.0 + collect.WATCH_MM + 0.5]   # above the watched drop
         self.assertTrue(all(f == 0.0 for h, f in quiet))       # nothing touched in the air
         self.assertGreaterEqual(sum(abs(h - 12.0) < 1e-6 for h, f in quiet), 21)   # 5 zero readings, 2 frames a press
