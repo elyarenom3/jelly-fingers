@@ -31,7 +31,7 @@ CELL = 0.5                         # grid size
 RHO = 50.0                         # gel resistivity in ohm metres. My guess until I measure it with jf_common.py --watch
 RS = 10e3                          # series resistor on each drive pin
 VCC, ADC_BITS = 5.0, 14
-NAVG = 4                           # matches jelly_readout.ino since 11 Dec (was 2)
+NAVG = 16                          # matches jelly_readout.ino since 12 Dec (was 4, and 2 before 11 Dec)
 GAUGE = 1.5                        # resistance change per unit stretch (Hardman et al. 2022)
 
 ELECTRODES = [(-BOLT_X, -BOLT_Y), (0, -BOLT_Y), (BOLT_X, -BOLT_Y), (BOLT_X, 0),

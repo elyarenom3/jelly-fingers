@@ -35,7 +35,7 @@ const uint8_t SENSE[N] = {A0, A1, A2, A3, A4, A5, A6, A7};
 const uint8_t HX_DT = 10, HX_SCK = 11;
 
 const uint16_t SETTLE_US = 3000;  // wait after switching the drive before reading
-const uint8_t  NAVG = 4;          // ADC samples summed per electrode
+const uint8_t  NAVG = 16;         // ADC samples summed per electrode
 
 const uint8_t QUICK[4][2] = {{0, 4}, {1, 5}, {2, 6}, {3, 7}};
 
