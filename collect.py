@@ -26,7 +26,8 @@ With the arm (cartridge on the fixed jaw, probe standing in the cradle):
 Files this script writes, all in the folder I run it from:
   jelly_config.json    load cell calibration, taught arm poses, pad limit
   presses_<finger>.csv one row per frame: 12 label columns, then 224 raw numbers
-  presses_<finger>_setaside.csv   hand rounds that failed the check after each round, or were stopped half way
+  presses_<finger>_setaside.csv   hand rounds that failed the check after each round, or were stopped half way,
+                       and hand presses taken back with r
   drift_<finger>.csv   same columns, unloaded frames only
   masses.csv           date, finger, what, grams
   notes.csv            date, finger, text
@@ -625,11 +626,35 @@ def cmd_hand(a):
                 print(f"\n{where[0].upper() + where[1:]}. The template stays where it is.")
             temp, rh = env(dev)
             holes = [(i, j) for i, j in GRID if (i + j) % 2 == (0 if side == "A" else 1)]
-            for k in rng.permutation(len(holes)):
-                i, j = holes[k]
+            order = [holes[k] for k in rng.permutation(len(holes))]
+            starts = []                                        # where each press of this half starts in rows
+            while True:
+                # r at the next prompt takes the last press back, for a press made at the wrong place: the stylus in
+                # the wrong hole, slipped out of it, or on the template. Its frames go to the set-aside file.
+                done = len(starts)
+                if done == len(order):
+                    r = input(f"   Press Enter to check these {done} presses (r: redo the last press). ")
+                else:
+                    i, j = order[done]
+                    show_hole(side, i, j)
+                    r = input("Stylus in hole X, tip clear of the skin. Press Enter, then push down slowly and lift off"
+                              + (" (r: redo the last press). " if done else ". "))
+                if r.strip().lower() == "r":
+                    if not done:
+                        print("   nothing to redo yet in this half")
+                        continue
+                    s = starts.pop()
+                    set_aside(aside, rows[s:])
+                    bad = rows[s][1]
+                    del rows[s:]
+                    note(f"I redid the press at x {bad['x_mm']:.1f} mm, y {bad['y_mm']:.1f} mm in {where}; "
+                         f"the first try went to {aside}.")
+                    print(f"   took that press back (its frames went to {aside}); press that hole again")
+                    continue
+                if done == len(order):
+                    break
                 u, v = grid_uv(i, j)
-                show_hole(side, i, j)
-                input("Stylus in hole X, tip clear of the skin. Press Enter, then push down slowly and lift off.")
+                starts.append(len(rows))
                 zero = np.mean([dev.load_raw() for _ in range(5)])             # re-zero every press
                 meta = dict(finger=a.finger, stage=a.stage, press=press, u=u, v=v,
                             x_mm=u * WIN_L, y_mm=v * WIN_W, temp_c=temp, rh=rh)
