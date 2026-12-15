@@ -11,7 +11,7 @@ Housekeeping, any time:
 
 Before the arm arrives (cartridge in the cradle on the load cell, stylus through the template):
   python collect.py scale --dev PORT                        calibrate the load cell with a known mass
-  python collect.py hand  --dev PORT --finger F01 --stage fresh --rounds 20
+  python collect.py hand  --dev PORT --finger F02 --stage fresh --rounds 20 --block 5
   python collect.py drift --dev PORT --finger F04 --hours 168
 
 With the arm (cartridge on the fixed jaw, probe standing in the cradle):
@@ -401,13 +401,13 @@ def show_hole(side, i, j):
     print("     X = press here, o = other holes in this position, arrows = the notched end of the template")
 
 
-# Checks after each template position of hand presses, so every 6 presses. I set the limits from H1 on F01, 14 Dec:
-# over the 25 good half rounds no electrode's pairs moved more than 0.0006 beyond the rest of the gel from one half
-# to the next, no resting share wandered more than 0.0018 within a half, the resting noise stayed at 0.0021 to 0.0024
-# and the signal was 4.1 to 6.8 times the noise. In the first half after E5 came off its pairs read 0.97, about 0.5
-# beyond the rest, and the signal was 3.3 times the noise.
+# Checks after every 6 hand presses (one round in one template position) and after every seating of the template.
+# I set the limits from H1 on F01, 14 Dec: over the 25 good half rounds no electrode's pairs moved more than 0.0006
+# beyond the rest of the gel from one half to the next, no resting share wandered more than 0.0018 within a half, the
+# resting noise stayed at 0.0021 to 0.0024 and the signal was 4.1 to 6.8 times the noise. In the first half after E5
+# came off its pairs read 0.97, about 0.5 beyond the rest, and the signal was 3.3 times the noise.
 SHARE_OK = (0.1, 0.9)       # outside this an electrode is cut off (near 1) or two electrodes are joined (near 0)
-SHIFT_MAX = 0.01            # one electrode's pairs moving this much more than the rest of the gel since the last round
+SHIFT_MAX = 0.01            # one electrode's pairs moving this much more than the rest of the gel since the last check
 WANDER_MAX = 0.02           # one resting share wandering this far from its median within a round
 NOISE_RISE = 1.5            # resting noise this many times the last good round's
 SNR_MIN = 3.5               # signal at 0.5 N and above over the resting noise, worked out as analyze.py check does
@@ -514,6 +514,17 @@ def last_round(path, finger, stage):
     return rest_ref(raw[rest], [p for p in pairs if len(p) == 2])
 
 
+def position_counts(path, finger, stage):
+    """Presses this fingertip and stage already have in each template position."""
+    a_holes = {tuple(np.round(grid_uv(i, j), 3)) for i, j in GRID if (i + j) % 2 == 0}
+    count = {"A": set(), "B": set()}
+    for r in read_rows(path):
+        if r["finger"] == finger and r["stage"] == stage:
+            side = "A" if (round(float(r["u"]), 3), round(float(r["v"]), 3)) in a_holes else "B"
+            count[side].add(r["press"])
+    return {k: len(v) for k, v in count.items()}
+
+
 def rest_check(dev, ref, n=10):
     """Takes n back-to-back resting frames (about 5 s) and checks them. Returns (problems, rest_ref of them)."""
     raw = np.array([dev.frame()[1] for _ in range(n)])
@@ -547,113 +558,138 @@ def set_aside(path, rows):
     log.f.close()
 
 
+def presses_in(rows):
+    return len({m["press"] for _, m in rows})
+
+
 def cmd_hand(a):
     dev, c = Readout(a.dev), cfg_load()
     need(c, "hx_per_n", "run 'python collect.py scale' first")
     path = a.out or f"presses_{a.finger}.csv"
     aside = os.path.splitext(path)[0] + "_setaside.csv"
-    ref = last_round(path, a.finger, a.stage)                   # the last round already in the log, if any
+    ref = last_round(path, a.finger, a.stage)                   # the last presses already in the log, if any
     log = Log(path)
     rng = np.random.default_rng()
     press = int(time.time())                                   # unique press ids across runs
-    done, rnd, started = 0, 0, False
+    # One half is the 6 presses of one round in one template position. I press `block` rounds in position A, then
+    # the same rounds in position B, and so on, so the template is turned once per block instead of every round.
+    block = max(1, min(a.block, a.rounds))
+    halves = [(f"round {r + 1} of {a.rounds}", side)
+              for b in range(0, a.rounds, block) for side in "AB" for r in range(b, min(b + block, a.rounds))]
+    # a run stopped part way through a block leaves one position ahead, so the next run first evens them up
+    have = position_counts(path, a.finger, a.stage)
+    gap, short = abs(have["A"] - have["B"]), ("B" if have["A"] > have["B"] else "A")
+    if gap:
+        n_extra = gap // 6 if gap % 6 == 0 else 0
+        print(f"{path} has {have['A']} presses in position A and {have['B']} in position B for {a.finger}, stage {a.stage}: "
+              + (f"I start with {n_extra} extra half round{'s' if n_extra > 1 else ''} in position {short} to even them up."
+                 if n_extra else "not a whole number of half rounds, so I leave them as they are."))
+        halves = [(f"extra round {r + 1} of {n_extra}", short) for r in range(n_extra)] + halves
+    kept = {"A": 0, "B": 0}
+    seated = None                                              # the position the template is in
 
     def note(text):
         add_row("notes.csv", ["date", "finger", "text"], [now(), a.finger, f"hand presses, stage {a.stage}: " + text])
 
-    while rnd < a.rounds:
-        rows, result = [], "pass"                              # this round's frames go to the log only once it passes
+    h = 0
+    while h < len(halves):
+        label, side = halves[h]
+        where = f"{label}, position {side}"
+        rows = []                                              # this half's frames go to the log only once it passes
         try:
-            for side in "AB":
-                holes = [(i, j) for i, j in GRID if (i + j) % 2 == (0 if side == "A" else 1)]
+            if side != seated:
                 end_name = "E0, E7 and E6" if side == "A" else "E2, E3 and E4"
-                input(f"\nRound {rnd + 1} of {a.rounds}, position {side}. Seat the template with its notch at the end "
+                input(f"\n{where[0].upper() + where[1:]}. Seat the template with its notch at the end "
                       f"with leads {end_name}. Press Enter.")
-                if not started:                                # check the leads before the first press
-                    started = True
-                    problems, start_ref = rest_check(dev, ref)
-                    began = "pass"
-                    if problems:
-                        began, fixed_ref = wait_for_fix(dev, ref, problems)
-                        if began == "fixed":
-                            start_ref = fixed_ref
-                        note("the check before the first round found " + "; ".join(w for w, _ in problems)
-                             + {"fixed": ". The resting check then passed and I started pressing.",
-                                "keep": ". I carried on as it was.", "stop": ". I stopped before pressing."}[began])
-                        if began == "stop":
-                            raise SystemExit("stopped, nothing added")
-                    else:
-                        print(f"   leads checked: all 28 pairs at {start_ref['span'].min():.2f} to {start_ref['span'].max():.2f}"
-                              + (f", resting noise {start_ref['noise'] / ref['noise']:.1f} times the last round in the log" if ref else ""))
-                    if ref and began != "keep":
-                        start_ref["noise"] = ref["noise"]      # 12 presses give a steadier noise than 10 frames
-                    ref = start_ref
-                temp, rh = env(dev)
-                first = len(rows)
-                for k in rng.permutation(len(holes)):
-                    i, j = holes[k]
-                    u, v = grid_uv(i, j)
-                    show_hole(side, i, j)
-                    input("Stylus in hole X, tip clear of the skin. Press Enter, then push down slowly and lift off.")
-                    zero = np.mean([dev.load_raw() for _ in range(5)])             # re-zero every press
-                    meta = dict(finger=a.finger, stage=a.stage, press=press, u=u, v=v,
-                                x_mm=u * WIN_L, y_mm=v * WIN_W, temp_c=temp, rh=rh)
-                    for _ in range(2):                                             # two unloaded frames per press
-                        _, raw = dev.frame()
-                        rows.append((raw, dict(t=time.time(), step=0, force_n=0.0, **meta)))
-                    n, peak, t0 = 0, 0.0, time.time()
-                    while time.time() - t0 < a.timeout:
-                        hx, raw = dev.frame()
-                        f1 = (hx - zero) / c["hx_per_n"]                           # force just before the frame
-                        f2 = (dev.load_raw() - zero) / c["hx_per_n"]               # and just after it
-                        f = (f1 + f2) / 2
-                        peak = max(peak, f)
-                        bar = "#" * int(np.clip(20 * f / a.fmax, 0, 30))
-                        print(f"\r   {f:5.2f} N |{bar:<30}| stop at {a.fmax:.1f} N ", end="", flush=True)
-                        steady = abs(f2 - f1) < max(0.10, 0.3 * f)                 # the force changed little while the frame was taken
-                        if 0.02 < f <= 1.5 * a.fmax and steady:
-                            n += 1
-                            rows.append((raw, dict(t=time.time(), step=n, force_n=f, **meta)))
-                        if peak > 0.3 * a.fmax and f < 0.02:                       # pressed and released
-                            break
-                    press += 1
-                    slow = "" if n >= 4 else "  (few frames: press more slowly next time)"
-                    print(f"\r   press {done + len({m['press'] for _, m in rows})}: peak {peak:.2f} N, {n} frames kept{slow}" + " " * 20)
-                # I check after each template position, so a lead knocked while re-seating it costs at most 6 presses
-                where = f"round {rnd + 1} of {a.rounds}, position {side}"
-                problems, half_ref, snr = round_problems(rows[first:], ref)
-                if not problems:
-                    print(f"   {where} checked: all 28 pairs at {half_ref['span'].min():.2f} to {half_ref['span'].max():.2f}, "
-                          f"resting noise {half_ref['noise'] / ref['noise']:.1f} times the last check's, signal {snr:.1f} times the noise")
-                    ref = half_ref
-                    continue
-                result, ref = wait_for_fix(dev, ref, problems)
-                n_press = len({m["press"] for _, m in rows})
-                note(f"the check after {where} found " + "; ".join(w for w, _ in problems)
-                     + {"fixed": f". The resting check then passed; I set the round's {n_press} presses so far aside in {aside} and repeated the round.",
-                        "keep": ". I kept them as they were.",
-                        "stop": f". I set the round's {n_press} presses so far aside in {aside} and stopped."}[result])
-                if result != "keep":
-                    break
-                ref = half_ref
+                # seating the template can knock a lead, so I check the leads at rest before the first press after it
+                since = "the last presses in the log" if seated is None else "the last check's"
+                seated = side
+                problems, seat_ref = rest_check(dev, ref)
+                began = "pass"
+                if problems:
+                    began, fixed_ref = wait_for_fix(dev, ref, problems)
+                    if began == "fixed":
+                        seat_ref = fixed_ref
+                    note(f"the check after seating the template for {where} found " + "; ".join(w for w, _ in problems)
+                         + {"fixed": ". The resting check then passed and I went on pressing.",
+                            "keep": ". I carried on as it was.", "stop": ". I stopped there."}[began])
+                    if began == "stop":
+                        break
+                else:
+                    print(f"   leads checked: all 28 pairs at {seat_ref['span'].min():.2f} to {seat_ref['span'].max():.2f}"
+                          + (f", resting noise {seat_ref['noise'] / ref['noise']:.1f} times {since}" if ref else ""))
+                if ref and began != "keep":
+                    seat_ref["noise"] = ref["noise"]           # 6 or 12 presses give a steadier noise than 10 frames
+                ref = seat_ref
+            else:
+                print(f"\n{where[0].upper() + where[1:]}. The template stays where it is.")
+            temp, rh = env(dev)
+            holes = [(i, j) for i, j in GRID if (i + j) % 2 == (0 if side == "A" else 1)]
+            for k in rng.permutation(len(holes)):
+                i, j = holes[k]
+                u, v = grid_uv(i, j)
+                show_hole(side, i, j)
+                input("Stylus in hole X, tip clear of the skin. Press Enter, then push down slowly and lift off.")
+                zero = np.mean([dev.load_raw() for _ in range(5)])             # re-zero every press
+                meta = dict(finger=a.finger, stage=a.stage, press=press, u=u, v=v,
+                            x_mm=u * WIN_L, y_mm=v * WIN_W, temp_c=temp, rh=rh)
+                for _ in range(2):                                             # two unloaded frames per press
+                    _, raw = dev.frame()
+                    rows.append((raw, dict(t=time.time(), step=0, force_n=0.0, **meta)))
+                n, peak, t0 = 0, 0.0, time.time()
+                while time.time() - t0 < a.timeout:
+                    hx, raw = dev.frame()
+                    f1 = (hx - zero) / c["hx_per_n"]                           # force just before the frame
+                    f2 = (dev.load_raw() - zero) / c["hx_per_n"]               # and just after it
+                    f = (f1 + f2) / 2
+                    peak = max(peak, f)
+                    bar = "#" * int(np.clip(20 * f / a.fmax, 0, 30))
+                    print(f"\r   {f:5.2f} N |{bar:<30}| stop at {a.fmax:.1f} N ", end="", flush=True)
+                    steady = abs(f2 - f1) < max(0.10, 0.3 * f)                 # the force changed little while the frame was taken
+                    if 0.02 < f <= 1.5 * a.fmax and steady:
+                        n += 1
+                        rows.append((raw, dict(t=time.time(), step=n, force_n=f, **meta)))
+                    if peak > 0.3 * a.fmax and f < 0.02:                       # pressed and released
+                        break
+                press += 1
+                slow = "" if n >= 4 else "  (few frames: press more slowly next time)"
+                print(f"\r   press {sum(kept.values()) + presses_in(rows)}: peak {peak:.2f} N, {n} frames kept{slow}" + " " * 20)
         except KeyboardInterrupt:
             if rows:
                 set_aside(aside, rows)
-                print(f"\nstopped half way through round {rnd + 1}: its {len({m['press'] for _, m in rows})} presses went to {aside}")
+                print(f"\nstopped half way through {where}: its {presses_in(rows)} presses went to {aside}")
             break
-        if result in ("fixed", "stop"):
-            set_aside(aside, rows)
-            if result == "stop":
-                break
-            print(f"   repeating round {rnd + 1}")
+        # I check after every 6 presses, so a lead that comes loose costs at most 6 presses
+        problems, half_ref, snr = round_problems(rows, ref)
+        result = "pass"
+        if problems:
+            result, fixed_ref = wait_for_fix(dev, ref, problems)
+            note(f"the check after {where} found " + "; ".join(w for w, _ in problems)
+                 + {"fixed": f". The resting check then passed; I set its {presses_in(rows)} presses aside in {aside} and repeated them.",
+                    "keep": ". I kept them as they were.",
+                    "stop": f". I set its {presses_in(rows)} presses aside in {aside} and stopped."}[result])
+        else:
+            print(f"   {where} checked: all 28 pairs at {half_ref['span'].min():.2f} to {half_ref['span'].max():.2f}, "
+                  f"resting noise {half_ref['noise'] / ref['noise']:.1f} times the last check's, signal {snr:.1f} times the noise. Kept.")
+        if result in ("pass", "keep"):
+            for raw, m in rows:
+                log.row(raw, **m)
+            kept[side] += presses_in(rows)
+            ref = half_ref
+            h += 1
             continue
-        for raw, m in rows:
-            log.row(raw, **m)
-        done += len({m["press"] for _, m in rows})
-        rnd += 1
-        print(f"   round {rnd} kept")
-    print(f"\n{done} presses added.")
-    file_summary(log.f.name, a.finger)
+        set_aside(aside, rows)
+        if result == "stop":
+            break
+        ref = fixed_ref
+        print(f"   repeating {where}")
+    print(f"\n{sum(kept.values())} presses added: {kept['A']} in position A, {kept['B']} in position B.")
+    log.f.close()
+    file_summary(path, a.finger)
+    have = position_counts(path, a.finger, a.stage)
+    if have["A"] != have["B"]:
+        print(f"For stage {a.stage} the log has {have['A']} presses in position A and {have['B']} in position B, so the 12 points "
+              "are uneven. The next run with this fingertip and stage presses the missing half rounds first.")
 
 
 # ----------------------------------------------------------------------------- presses with the arm
@@ -2001,6 +2037,8 @@ def parser():
         p.add_argument("--condition", type=int, default=0, help="grasp: condition number, 1 to 4")
         p.add_argument("--anvil", type=int, default=20, help="grasp: which anvil is fitted, 5 or 20")
         p.add_argument("--rounds", type=int, default=5, help="hand: one round is 12 presses, 6 in each template position")
+        p.add_argument("--block", type=int, default=1, help="hand: rounds pressed in one template position before turning "
+                       "it, for example 5. 1 turns it every round")
         p.add_argument("--timeout", type=float, default=20, help="hand: seconds to wait for one press")
         p.add_argument("--n", type=int, default=300); p.add_argument("--grid", action="store_true")
         p.add_argument("--step", type=float, default=STEP_MM, help=f"press, check: each press step, mm (default {STEP_MM:g})")
