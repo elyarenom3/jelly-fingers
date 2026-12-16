@@ -30,6 +30,9 @@ from jf_common import PAIRS, N_EL, feature_vector, features, load, make_xy
 WIN_L, WIN_W = 28.0, 14.0
 F_CONTACT = 0.05
 N_PAT = len(PAIRS) * (N_EL - 2)          # 168 pattern features come first, then 28 span features
+STOP_N = {"cut": 0.5}                    # stages pressed to a lower stop force than 1 N (collect.py hand --fmax). check
+                                         # judges their signal from half that force up, against limits cut in the same
+                                         # proportion, as collect.py does after every 6 presses
 
 
 def record(source, name, stage, metrics):
@@ -83,12 +86,15 @@ def cmd_check(a):
                 i = np.where(m)[0][press == k][0]
                 key = (round(float(meta["x_mm"][i]), 1), round(float(meta["y_mm"][i]), 1))
                 pts[key] = pts.get(key, 0) + 1
-            # signal: change from the unloaded frame at 0.5 N and above. noise: difference between the two unloaded frames
+            # signal: change from the unloaded frame at 0.5 N and above (half the stop force for a stage in STOP_N).
+            # noise: difference between the two unloaded frames
+            scale = min(1.0, STOP_N.get(stage, 1.0))
+            f_sig = 0.5 * scale
             sig, noise = [], []
             idx = np.where(m)[0]
             for k in ids:
                 j = idx[press == k]
-                un = j[meta["step"][j] == 0]; hit = j[(meta["step"][j] > 0) & (meta["force_n"][j] >= 0.5)]
+                un = j[meta["step"][j] == 0]; hit = j[(meta["step"][j] > 0) & (meta["force_n"][j] >= f_sig)]
                 if len(un) >= 2:
                     noise.append(np.linalg.norm(f[un[0]] - f[un[1]]) / np.sqrt(2))
                 if len(un) >= 1 and len(hit) >= 1:
@@ -99,7 +105,7 @@ def cmd_check(a):
             print(f"      peak force per press: median {np.median(peak):.2f} N, range {peak.min():.2f} to {peak.max():.2f} N")
             print(f"      press positions: {len(pts)} different points" + (f", presses per point {min(pts.values())} to {max(pts.values())}" if len(pts) <= 12 else " (random)"))
             print(f"      share of supply across the gel: {span[m].min():.2f} to {span[m].max():.2f}")
-            print(f"      signal at 0.5 N and above is {snr:.1f} times the resting noise")
+            print(f"      signal at {f_sig:g} N and above is {snr:.1f} times the resting noise")
             t, h = meta["temp_c"][m], meta["rh"][m]
             if np.isfinite(t).any():
                 print(f"      temperature {np.nanmin(t):.1f} to {np.nanmax(t):.1f} C, humidity {np.nanmin(h):.0f} to {np.nanmax(h):.0f}%")
@@ -107,9 +113,9 @@ def cmd_check(a):
             if (n_un != 2).any(): warn.append(f"{int((n_un != 2).sum())} presses do not have exactly 2 unloaded frames")
             if np.median(n_hit) < 4: warn.append("fewer than 4 frames per press: press more slowly")
             if (n_hit == 0).any(): warn.append(f"{int((n_hit == 0).sum())} presses have no pressed frame and will be skipped")
-            if np.median(peak) < 0.5 and stage != "cut": warn.append("median peak force below 0.5 N")
+            if np.median(peak) < 0.5 * scale: warn.append(f"median peak force below {0.5 * scale:g} N")
             if span[m].min() < 0.1 or span[m].max() > 0.9: warn.append("share of supply outside 0.1 to 0.9: change the drive resistors")
-            if snr < 5: warn.append("signal below 5 times the noise: check the air pocket and the leads")
+            if snr < 5 * scale: warn.append(f"signal below {5 * scale:g} times the noise: check the air pocket and the leads")
             if len(pts) <= 12 and min(pts.values()) < 0.5 * np.mean(list(pts.values())): warn.append("some press points have under half the average number of presses")
             for w_ in warn:
                 print("      WARNING:", w_)

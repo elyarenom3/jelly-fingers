@@ -412,6 +412,10 @@ SHIFT_MAX = 0.01            # one electrode's pairs moving this much more than t
 WANDER_MAX = 0.02           # one resting share wandering this far from its median within a round
 NOISE_RISE = 1.5            # resting noise this many times the last good round's
 SNR_MIN = 3.5               # signal at 0.5 N and above over the resting noise, worked out as analyze.py check does
+# Presses that stop below 1 N (--fmax 0.5 in the cut stage) are judged from frames at half their stop force and up,
+# against SNR_MIN cut in the same proportion. Faking half-force presses from the H1 presses on F01 to F04 (each press cut
+# off at its first frame over 0.55 N), the signal from 0.25 N up came to 0.47 to 0.59 of the full-force check's (F03
+# 2.6 times the noise, worst half 2.1), where at 0.5 N and up 88% of F03's halves and 35% of F01's fell under 3.5.
 
 
 def own_pairs(e):
@@ -473,8 +477,10 @@ def rest_problems(raw, pairs, ref):
     return out
 
 
-def round_problems(rows, ref):
-    """rows: (raw, meta) of some presses. Returns (problems, rest_ref of them, signal over noise)."""
+def round_problems(rows, ref, fmax=1.0):
+    """rows: (raw, meta) of some presses, pressed up to fmax newtons. Returns (problems, rest_ref of them, signal over noise)."""
+    scale = min(1.0, fmax)                                     # below 1 N the signal is judged at the force pressed
+    f_sig, snr_min = 0.5 * scale, SNR_MIN * scale
     raw = np.array([r for r, _ in rows])
     press = np.array([m["press"] for _, m in rows])
     step = np.array([m["step"] for _, m in rows])
@@ -487,7 +493,7 @@ def round_problems(rows, ref):
     sig = []
     for k in ids:
         un = np.where((press == k) & (step == 0))[0]
-        hit = np.where((press == k) & (step > 0) & (force >= 0.5))[0]
+        hit = np.where((press == k) & (step > 0) & (force >= f_sig))[0]
         if len(un) and len(hit):
             sig.append(np.linalg.norm(f[hit] - f[un].mean(0), axis=1).mean())
     noise = rest_noise(f[rest], pairs)
@@ -495,8 +501,10 @@ def round_problems(rows, ref):
     empty = sum(1 for k in ids if not ((press == k) & (step > 0)).any())
     if 4 * empty >= len(ids):
         out.append((f"{empty} of the {len(ids)} presses kept no pressed frame", "is the load cell lead on? Press slowly"))
-    if snr < SNR_MIN:
-        out.append((f"the signal is only {snr:.1f} times the resting noise (good half rounds on 14 Dec: 4.1 to 6.8)",
+    if snr < snr_min:
+        out.append((f"the signal is only {snr:.1f} times the resting noise"
+                    + (" (good half rounds on 14 Dec: 4.1 to 6.8)" if scale == 1 else
+                       f" at {f_sig:.2f} N and above, under the {snr_min:.2f} this check needs at --fmax {fmax:g}"),
                     "is the stylus reaching the skin, and are the leads on?"))
     return out, rest_ref(raw[rest], pairs, noise), snr
 
@@ -696,7 +704,7 @@ def cmd_hand(a):
             lost = (where, rows, e)
             break
         # I check after every 6 presses, so a lead that comes loose costs at most 6 presses
-        problems, half_ref, snr = round_problems(rows, ref)
+        problems, half_ref, snr = round_problems(rows, ref, a.fmax)
         result = "pass"
         if problems:
             try:
