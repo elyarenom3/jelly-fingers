@@ -91,7 +91,7 @@ class Log:
 
     def __init__(self, path):
         import os
-        new = not os.path.exists(path)
+        new = not os.path.exists(path) or os.path.getsize(path) == 0
         self.f = open(path, "a", newline="")
         self.w = csv.writer(self.f)
         if new:
@@ -108,13 +108,13 @@ def load(paths):
     for path in ([paths] if isinstance(paths, str) else paths):
         with open(path) as f:
             r = csv.reader(f)
-            next(r)
+            next(r, None)
             rows += [row for row in r if len(row) == len(META) + N_RAW]
-    cols = list(zip(*rows))
+    cols = list(zip(*rows)) or [()] * len(META)          # a log with no rows yet gives empty arrays
     meta = {}
     for i, k in enumerate(META):
         if k in ("finger", "stage"):
-            meta[k] = np.array(cols[i])
+            meta[k] = np.array(cols[i], dtype=str)
         else:
             meta[k] = np.array([float(x) if x not in ("", "nan") else np.nan for x in cols[i]])
     raw = np.array([r[len(META):] for r in rows], dtype=np.float64).reshape(-1, len(PAIRS), N_EL)
