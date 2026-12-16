@@ -16,6 +16,8 @@ jelly_config.json
 # Large raw sensor logs
 presses_*.csv
 drift_*.csv
+dryrun*.csv
+dryrun*_trace.jsonl
 
 # Outputs the scripts regenerate
 results.csv
