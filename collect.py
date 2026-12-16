@@ -45,7 +45,7 @@ import time
 
 import numpy as np
 
-from jf_common import N_EL, PAIRS, Log, QUICK_PAIRS, Readout, feature_vector, features, load
+from jf_common import N_EL, PAIRS, Log, NoReply, QUICK_PAIRS, Readout, feature_vector, features, load
 
 CFG = "jelly_config.json"
 WIN_L, WIN_W = 28.0, 14.0        # membrane window in mm, same as jelly_finger.scad
@@ -563,8 +563,14 @@ def presses_in(rows):
     return len({m["press"] for _, m in rows})
 
 
+def plural(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "es" if word.endswith("s") else "s")
+
+
 def cmd_hand(a):
+    from serial import SerialException
     dev, c = Readout(a.dev), cfg_load()
+    board_lost = (SerialException, NoReply)                    # the USB lead came out, or the Arduino stopped answering
     need(c, "hx_per_n", "run 'python collect.py scale' first")
     path = a.out or f"presses_{a.finger}.csv"
     aside = os.path.splitext(path)[0] + "_setaside.csv"
@@ -586,8 +592,10 @@ def cmd_hand(a):
               + (f"I start with {n_extra} extra half round{'s' if n_extra > 1 else ''} in position {short} to even them up."
                  if n_extra else "not a whole number of half rounds, so I leave them as they are."))
         halves = [(f"extra round {r + 1} of {n_extra}", short) for r in range(n_extra)] + halves
+    target = max(have.values()) + 6 * a.rounds                 # presses in each position once this run is done
     kept = {"A": 0, "B": 0}
     seated = None                                              # the position the template is in
+    lost = None                                                # (where, rows, error) if the board dropped out
 
     def note(text):
         add_row("notes.csv", ["date", "finger", "text"], [now(), a.finger, f"hand presses, stage {a.stage}: " + text])
@@ -684,11 +692,18 @@ def cmd_hand(a):
                 set_aside(aside, rows)
                 print(f"\nstopped half way through {where}: its {presses_in(rows)} presses went to {aside}")
             break
+        except board_lost as e:
+            lost = (where, rows, e)
+            break
         # I check after every 6 presses, so a lead that comes loose costs at most 6 presses
         problems, half_ref, snr = round_problems(rows, ref)
         result = "pass"
         if problems:
-            result, fixed_ref = wait_for_fix(dev, ref, problems)
+            try:
+                result, fixed_ref = wait_for_fix(dev, ref, problems)
+            except board_lost as e:
+                lost = (where, rows, e)
+                break
             note(f"the check after {where} found " + "; ".join(w for w, _ in problems)
                  + {"fixed": f". The resting check then passed; I set its {presses_in(rows)} presses aside in {aside} and repeated them.",
                     "keep": ". I kept them as they were.",
@@ -708,13 +723,25 @@ def cmd_hand(a):
             break
         ref = fixed_ref
         print(f"   repeating {where}")
+    if lost:
+        where, rows, e = lost
+        if rows:
+            set_aside(aside, rows)
+        print(f"\nTHE READOUT DROPPED OUT during {where} ({type(e).__name__}: {e}). Check that the Arduino's USB lead is in "
+              f"at both ends." + (f" This half's {plural(presses_in(rows), 'press')} went to {aside}." if rows else ""))
+        note(f"the readout dropped out during {where} ({type(e).__name__}: {e})"
+             + (f"; its {plural(presses_in(rows), 'press')} went to {aside}." if rows else ", before its first press."))
     print(f"\n{sum(kept.values())} presses added: {kept['A']} in position A, {kept['B']} in position B.")
     log.f.close()
     file_summary(path, a.finger)
     have = position_counts(path, a.finger, a.stage)
+    left = max(0, (target - max(have.values())) // 6)
     if have["A"] != have["B"]:
         print(f"For stage {a.stage} the log has {have['A']} presses in position A and {have['B']} in position B, so the 12 points "
               "are uneven. The next run with this fingertip and stage presses the missing half rounds first.")
+    if left or have["A"] != have["B"]:
+        print(f"To finish this run, start it again with --rounds {left}"
+              + (" (it then only presses the missing half rounds)." if not left else "."))
 
 
 # ----------------------------------------------------------------------------- presses with the arm

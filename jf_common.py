@@ -26,6 +26,10 @@ META = ["t", "finger", "stage", "press", "u", "v", "x_mm", "y_mm", "step", "forc
 N_RAW = len(PAIRS) * N_EL                                    # 224 numbers per full frame
 
 
+class NoReply(RuntimeError):
+    """The Arduino is connected but did not answer."""
+
+
 class Readout:
     """Talks to jelly_readout.ino over USB serial."""
 
@@ -41,7 +45,7 @@ class Readout:
             parts = self.ser.readline().decode(errors="ignore").strip().split(",")
             if parts and parts[0] == tag:
                 return parts
-        raise RuntimeError(f"no '{tag}' reply from the Arduino, check the port and the sketch")
+        raise NoReply(f"no '{tag}' reply from the Arduino, check the port and the sketch")
 
     def frame(self, quick=False):
         """Returns (load cell raw, array of shape (pairs, 8))."""
