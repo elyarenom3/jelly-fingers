@@ -159,20 +159,25 @@ class Arm:
         import serial
         from serial.tools import list_ports
         if port in (None, "auto"):       # the driver board has two USB-C sockets, only one talks to the arm
-            ports = [p.device for p in list_ports.comports() if p.device != skip]
+            found = [p for p in list_ports.comports() if p.device != skip and p.vid is not None]   # USB ports only
+            found.sort(key=lambda p: "UART" not in (p.description or ""))   # the arm's CP2102N first
+            ports = [p.device for p in found]
         else:
             ports = [port]
         self.ser = None
         for name in ports:
             s = serial.Serial()
             s.port, s.baudrate, s.timeout = name, 115200, 0.05
-            s.rts = False                # raising RTS or DTR restarts the arm's controller
-            s.dtr = False
             try:
                 s.open()
+                # RTS on by itself restarts the arm's controller. The port opens with both lines on, and setting both
+                # off before open() let pyserial drop DTR first: every run restarted the arm, which drove itself to its
+                # start pose and only answered about 6 s later. Turning RTS off first leaves it running (17 Dec).
+                s.rts = False
+                s.dtr = False
                 time.sleep(0.3)
                 self.ser = s
-                self.feedback(timeout=1.5)
+                self.feedback(timeout=3.5)   # up to 10.5 s, in case it does restart (just switched on)
                 self.port = name
                 break
             except Exception:
@@ -187,6 +192,14 @@ class Arm:
         self.keys = list(self.KEYS)
         self.target = None               # the last pose the arm was told to go to, as planned
         self.bias = np.zeros(6)          # added to every pose sent, so the arm's weight does not leave it below it
+        # Without the restart, whatever the last run left behind stays. The gain goes back to the firmware's own, as
+        # a restart did (press and check raise it again themselves), and motors left off by a teach that was stopped
+        # half way come back on, holding the pose the arm is in.
+        self.gain_reset()
+        fb = self.feedback()
+        if not all(fb.get("torswitch" + k, 1) for k in "BSETRG"):
+            print("The arm's motors were off. Switching them on, holding the arm where it is.")
+            self.stiff()
 
     def _tx(self, cmd):
         self.ser.write((json.dumps(cmd) + "\n").encode())
