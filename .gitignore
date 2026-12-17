@@ -18,6 +18,7 @@ presses_*.csv
 drift_*.csv
 dryrun*.csv
 dryrun*_trace.jsonl
+cut_baseline_*.csv
 
 # Outputs the scripts regenerate
 results.csv
