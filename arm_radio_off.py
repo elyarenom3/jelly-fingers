@@ -10,9 +10,13 @@ The Waveshare web app stops working while the hotspot is off. To bring it back:
     python arm_radio_off.py --arm auto --undo
 
 Commands sent (Waveshare RoArm JSON command set):
-    {"T":401,"cmd":0}   Wi-Fi off at start-up, kept after power-off   (--undo sends cmd 1: hotspot on)
-    {"T":408}           Wi-Fi off now
-    {"T":405}           report the Wi-Fi settings, so I can check
+    {"T":407,"mode":0,...}   writes wifiConfig.json: Wi-Fi off at start-up, kept after power-off,
+                             hotspot name and password spelt out   (--undo sends mode 1: hotspot on)
+    {"T":408}                Wi-Fi off now (407 also starts the hotspot straight away)
+    {"T":405}                report the Wi-Fi settings, so I can check
+I don't use {"T":401}, which only sets the start-up mode: when the arm started with Wi-Fi off, it rewrote
+wifiConfig.json with leftover memory as the hotspot name (17 Dec: "i_mo?O"). The names that 405 reports
+are just as unreliable, so I print only its start-up mode and IP.
 """
 import argparse
 import json
@@ -21,16 +25,20 @@ import time
 import serial
 from serial.tools import list_ports
 
-OFF = [{"T": 401, "cmd": 0}, {"T": 408}, {"T": 405}]
-UNDO = [{"T": 401, "cmd": 1}, {"T": 405}]
+NAMES = {"ap_ssid": "RoArm-M3", "ap_password": "12345678", "sta_ssid": "none", "sta_password": "none"}
+OFF = [{"T": 407, "mode": 0, **NAMES}, {"T": 408}, {"T": 405}]
+UNDO = [{"T": 407, "mode": 1, **NAMES}, {"T": 405}]
+MODES = {0: "off", 1: "hotspot", 2: "joins a network", 3: "hotspot and joins a network"}
 
 
 def open_port(name):
     s = serial.Serial()
     s.port, s.baudrate, s.timeout = name, 115200, 0.1
-    s.rts = False                     # raising RTS or DTR restarts the arm's controller
-    s.dtr = False
     s.open()
+    # RTS on by itself restarts the arm's controller. The port opens with both lines on, and setting both off
+    # before open() let pyserial drop DTR first, which restarted the arm every time. So RTS goes off first.
+    s.rts = False
+    s.dtr = False
     time.sleep(0.3)
     return s
 
@@ -43,15 +51,22 @@ def talk(s, cmd, wait=0.6):
 
 
 def find_arm(port):
-    names = [p.device for p in list_ports.comports()] if port == "auto" else [port]
+    if port == "auto":                    # USB ports only: Bluetooth and debug ports would each cost the full wait
+        names = [p.device for p in list_ports.comports() if p.vid is not None]
+    else:
+        names = [port]
     for name in names:
         try:
             s = open_port(name)
         except Exception:
             continue
+        # If the arm does restart (just powered on, or another script restarted it), it only answers about
+        # 6 s later, after its start-up, so I keep asking for up to 10 s.
         try:
-            if '"T":1051' in talk(s, {"T": 105}, wait=1.0):
-                return s
+            end = time.time() + 10
+            while time.time() < end:
+                if '"T":1051' in talk(s, {"T": 105}, wait=1.0):
+                    return s
         except Exception:
             pass
         s.close()
@@ -71,11 +86,17 @@ def main():
         print("sent", json.dumps(cmd))
         for line in reply.splitlines():
             line = line.strip()
+            if line.startswith('{"wifi_mode_on_boot"'):    # 405's report: its names can be leftover memory
+                try:
+                    info = json.JSONDecoder(strict=False).raw_decode(line)[0]     # other text can follow it
+                    line = f'Wi-Fi at start-up: {MODES.get(info["wifi_mode_on_boot"], "?")}, IP now: {info["ip"]}'
+                except (ValueError, KeyError):
+                    pass
             if line and '"T":1051' not in line:            # skip routine position reports
                 print("   arm replied:", line[:300])
     s.close()
     if a.undo:
-        print("Done. Switch the arm off and on again: the hotspot comes back.")
+        print("Done. The RoArm-M3 hotspot is on again, and the arm starts up with it.")
     else:
         print("Done. Check the phone's Wi-Fi list: the RoArm hotspot should vanish within a minute.")
         print("If it's still there, switch the arm off and on again. It now starts up with Wi-Fi off.")
