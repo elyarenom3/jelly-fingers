@@ -1944,7 +1944,11 @@ def cmd_adjust(a):
     Changes the taught poses without the arm, and keeps the previous ones so --undo puts them back.
     --across MM moves E6 and E4 that much further from E0 and E2, and --along MM moves E2 and E4 that much further
     from E0 and E6, each along the direction it was taught in. --straight moves the corners up to where the probe
-    meets the pad and replaces the lift with one that goes straight up, from the arm's geometry.
+    meets the pad and replaces the lift with one that goes straight up, from the arm's geometry. --turn is for a
+    carrier on the jaw turned round from the teach: it renames the corners, E0 with E4 and E2 with E6, so each
+    point u, v becomes 1 - u, 1 - v and the arm presses the same 12 grid spots under their right names. On 18 Dec
+    the first press of a check landed by the E4 lead, with the carrier's E0 towards the wrist, and I did not want to
+    re-teach.
     """
     c = cfg_load()
     need(c, "touch", "run 'python collect.py teach' first")
@@ -1957,11 +1961,19 @@ def cmd_adjust(a):
         cfg_save(c)
         print(f"put back the poses from before the last adjust in {CFG}")
         return
-    if not (a.across or a.along or a.straight):
-        raise SystemExit("Say what to change: --across MM, --along MM and/or --straight. --undo puts the last change back.")
+    if not (a.across or a.along or a.straight or a.turn):
+        raise SystemExit("Say what to change: --across MM, --along MM, --straight and/or --turn. --undo puts the last "
+                         "change back.")
     before = {k: copy.deepcopy(c[k]) for k in KEPT if k in c}
-    t = np.array(c["touch"])
     done = []
+    if a.turn:                                         # E0, E2, E6, E4 take the poses of E4, E6, E2, E0
+        for k in ("touch", "touch_taught", "touch_xyz"):
+            if k in c:
+                c[k] = c[k][::-1]
+        if "contact" in c:
+            c["contact"]["heights"] = c["contact"]["heights"][::-1]
+        done.append("corners renamed for a carrier turned round on the jaw: E0 with E4, E2 with E6 (the lift is unchanged)")
+    t = np.array(c["touch"])
     if a.across:
         f = a.across / WIN_W
         t[2], t[3] = t[2] + f * (t[2] - t[0]), t[3] + f * (t[3] - t[1])
@@ -2137,6 +2149,8 @@ def parser():
         p.add_argument("--along", type=float, default=0.0, help="adjust: move E2 and E4 this many mm further from E0 and E6")
         p.add_argument("--straight", action="store_true", help="adjust: replace the lift with one straight up, from the "
                                                                 "arm's geometry")
+        p.add_argument("--turn", action="store_true", help="adjust: the carrier sits on the jaw turned round from the "
+                                                            "teach, so rename the corners E0 with E4 and E2 with E6")
         p.add_argument("--undo", action="store_true", help="adjust: put back the poses from before the last adjust")
         p.add_argument("--show", type=float, default=SHOW_MM, help=f"teach: how far above each new corner the arm shows it, "
                                                                     f"mm (default {SHOW_MM:g})")
