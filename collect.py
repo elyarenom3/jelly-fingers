@@ -71,6 +71,7 @@ MARGIN = 0.03                    # radians kept between a planned pose and a joi
 COARSE_MM = 1.0                  # check: how far below the surface something must be felt to count as touching there
 DESCENT_DT = 0.05                # check: seconds per press step on the slow way down to the surface
 SEARCH_MM = 10.0                 # check: how far below the taught touch it keeps searching
+RETRY_MM = 10.0                  # check: when the smooth way down feels nothing, the nudged one starts this far above it
 REFINE_MM = 2.0                  # check: from the first touch on the way down it goes back up this far above it, and above
                                  # where the encoders put the pad then, and comes down again in press steps
 FLAT_MM = 0.3                    # check: corners further than this from the surface get moved onto it when saving
@@ -1479,7 +1480,11 @@ def find_surface(arm, dev, c, a, t, clear, zero):
     and comes down again in press steps, each a goto that lets the arm settle as a press step does. The first of
     those that feels the probe gives the surface, and from there it presses on to the force limit, as a press would.
     If the very first press step feels it, the surface may sit higher still, so it goes up further and comes down
-    again. Going back up is in whole steps, so an arm that keeps up gets the surface the smooth move found.
+    again. If the smooth move feels nothing, the pad may never have got down there: it is a string of plain sends,
+    and with those my shoulder and elbow stop short at gain 48, up to 11 mm on 12 Dec. On 17 and 18 Dec three checks
+    felt nothing at one point each (E0, (0,2), and E0 again after adjust --turn), while every press of the dry runs
+    around them, which nudge, found the pad. So it comes down once more from RETRY_MM in DROP_MM steps, each nudged until the encoders
+    agree, reading the load cell after each, as a press's drop does, and only then reports nothing felt. Going back up is in whole steps, so an arm that keeps up gets the surface the smooth move found.
     A reading above F_TOUCH counts as a touch only when the next one, taken without moving further, is above it
     too: a jolt or a burst of noise has passed by then, a touch presses as hard or harder.
     Returns surface (mm above the taught touch, half a step above the press step that first felt the probe; None if
@@ -1499,7 +1504,7 @@ def find_surface(arm, dev, c, a, t, clear, zero):
         r["jolts"].append(f)
         return None
 
-    r = dict(surface=None, sag=None, forces=[], why="nothing felt", stiff=None, jolts=[])
+    r = dict(surface=None, sag=None, forces=[], why="nothing felt", stiff=None, jolts=[], nudged=False)
     dt = DESCENT_DT
     spd = int(np.clip(np.abs(mm(c, a.step)).max() / arm.COUNT / dt * 1.3, 40, 1500))
     hit = None
@@ -1510,6 +1515,10 @@ def find_surface(arm, dev, c, a, t, clear, zero):
         if touched() is not None:
             hit = h
             break
+    if hit is None:                                    # the smooth way down may have stopped short of the pad:
+        hit, more = watch_down(arm, dev, c, t, min(clear, RETRY_MM), -SEARCH_MM, zero)   # again, nudged
+        r["jolts"] += more
+        r["nudged"] = hit is not None
     if hit is None:
         return r
     r["sag"] = hit - height_of(c, t, arm.read())
@@ -1826,6 +1835,7 @@ def cmd_check(a):
                 k = gap_scale(g, answers.get("gap_mm"), clear, p["surface"])
             print(f"{name}: {p['f_wait']:.2f} N at the waiting pose, surface "
                   + ("not found" if p["surface"] is None else words(k * p["surface"]))
+                  + (" (found on a second, nudged way down: the smooth one felt nothing)" if p["nudged"] else "")
                   + (f" (on the way down the arm was {abs(k * p['sag']):.1f} mm {'above' if p['sag'] < 0 else 'below'} "
                      f"where it was told at the first touch)" if p["sag"] and abs(k * p["sag"]) > 1 else "")
                   + (f", {p['stiff'] / k:.2f} N/mm after contact" if p["stiff"] else "")
